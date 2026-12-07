@@ -548,6 +548,10 @@ class NoteProcessorWindow(QMainWindow):
         self.ai_dock.set_document_context_provider(self._provide_ai_context)
         if hasattr(self.ai_dock, "set_document_size_provider"):
             self.ai_dock.set_document_size_provider(self._provide_ai_context_size)
+        if hasattr(self.ai_dock, "set_open_tabs_provider"):
+            self.ai_dock.set_open_tabs_provider(self._list_open_tabs_for_ai)
+        if hasattr(self.ai_dock, "set_tab_context_provider"):
+            self.ai_dock.set_tab_context_provider(self._provide_tab_context_by_key)
         self.ribbon.syncDockToggles(
             navigator=False,
             comments=False,
@@ -1035,6 +1039,7 @@ class NoteProcessorWindow(QMainWindow):
         idx = self.tab_widget.indexOf(tab)
         if idx < 0:
             return
+        prev_clean = self.tab_widget.tabText(idx).lstrip("*")
         name = self._tab_display_name(tab)
         dirty = self._tab_is_modified(tab)
         self.tab_widget.setTabText(idx, f"*{name}" if dirty else name)
@@ -1044,6 +1049,12 @@ class NoteProcessorWindow(QMainWindow):
             self.setWindowTitle(
                 f"{'*' if dirty else ''}{name} — MarkItDown Word & Spreadsheet Processor"
             )
+        if (
+            prev_clean != name
+            and hasattr(self, "ai_dock")
+            and hasattr(self.ai_dock, "refresh_open_tabs")
+        ):
+            self.ai_dock.refresh_open_tabs()
 
     def _sync_dock_ui_state(
         self,
@@ -1155,6 +1166,8 @@ class NoteProcessorWindow(QMainWindow):
         idx = self.tab_widget.addTab(tab, title)
         self.tab_widget.setCurrentIndex(idx)
         self._refresh_tab_title(tab)
+        if hasattr(self.ai_dock, "refresh_open_tabs"):
+            self.ai_dock.refresh_open_tabs()
         return tab
 
     def new_spreadsheet_tab(self, title: Optional[str] = None) -> QtSpreadsheetTab:
@@ -1174,6 +1187,8 @@ class NoteProcessorWindow(QMainWindow):
         idx = self.tab_widget.addTab(tab, title)
         self.tab_widget.setCurrentIndex(idx)
         self._refresh_tab_title(tab)
+        if hasattr(self.ai_dock, "refresh_open_tabs"):
+            self.ai_dock.refresh_open_tabs()
         return tab
 
     def _configure_word_tab(self, tab: WordDocumentTab) -> None:
@@ -1307,6 +1322,8 @@ class NoteProcessorWindow(QMainWindow):
         idx = self.tab_widget.addTab(tab, os.path.basename(filepath))
         self.tab_widget.setCurrentIndex(idx)
         self._refresh_tab_title(tab)
+        if hasattr(self.ai_dock, "refresh_open_tabs"):
+            self.ai_dock.refresh_open_tabs()
         self._add_recent_file(filepath)
         self.statusBar().showMessage(f"Opened {os.path.basename(filepath)}", 4000)
         return tab
@@ -1350,6 +1367,8 @@ class NoteProcessorWindow(QMainWindow):
         idx = self.tab_widget.addTab(tab, os.path.basename(filepath))
         self.tab_widget.setCurrentIndex(idx)
         self._refresh_tab_title(tab)
+        if hasattr(self.ai_dock, "refresh_open_tabs"):
+            self.ai_dock.refresh_open_tabs()
         self._add_recent_file(filepath)
 
         comments = list(payload.get("comments") or [])
@@ -1741,6 +1760,8 @@ class NoteProcessorWindow(QMainWindow):
                     self.set_process_activity("export", False, "")
             widget._mark_closed()
         self.tab_widget.removeTab(index)
+        if hasattr(self.ai_dock, "refresh_open_tabs"):
+            self.ai_dock.refresh_open_tabs()
         widget.deleteLater()
 
         if self.tab_widget.count() == 0:
@@ -3360,14 +3381,29 @@ class NoteProcessorWindow(QMainWindow):
 
     # ------------------------------------------------------------------ AI Integration
 
-    def _provide_ai_context(self, include_comments: bool = True) -> Tuple[Optional[str], str, str, bool]:
-        doc = self._current_word_tab()
-        if doc is not None:
-            doc_key = doc.file_path or doc.source_file_path or f"untitled:{id(doc)}"
-            title = os.path.basename(doc.file_path) if doc.file_path else doc.tab_title
-            comments = list(getattr(doc, "_comments", None) or [])
+    def _tab_doc_key(self, tab: Optional[QWidget]) -> Optional[str]:
+        if isinstance(tab, WordDocumentTab):
+            return tab.file_path or tab.source_file_path or f"untitled:{id(tab)}"
+        if isinstance(tab, QtSpreadsheetTab):
+            return tab.file_path or f"sheet:{id(tab)}"
+        return None
+
+    def _tab_clean_title(self, tab: Optional[QWidget]) -> str:
+        if isinstance(tab, WordDocumentTab):
+            return os.path.basename(tab.file_path) if tab.file_path else (tab.tab_title or "Untitled")
+        if isinstance(tab, QtSpreadsheetTab):
+            return self._tab_display_name(tab)
+        return ""
+
+    def _extract_tab_context(
+        self, tab: Optional[QWidget], include_comments: bool = True
+    ) -> Tuple[Optional[str], str, str, bool]:
+        if isinstance(tab, WordDocumentTab):
+            doc_key = self._tab_doc_key(tab)
+            title = self._tab_clean_title(tab)
+            comments = list(getattr(tab, "_comments", None) or [])
             want_comments = bool(include_comments) and bool(comments)
-            ctx = doc.get_markdown_sync(include_deleted=False, include_comments=want_comments)
+            ctx = tab.get_markdown_sync(include_deleted=False, include_comments=want_comments)
             if want_comments:
                 ctx = comments_manager.update_document_comments_store(ctx, []).rstrip()
                 formatted_comments = format_comments_for_ai(comments)
@@ -3375,21 +3411,21 @@ class NoteProcessorWindow(QMainWindow):
                     ctx = f"{ctx}\n\n{formatted_comments}\n" if ctx else f"{formatted_comments}\n"
             return (doc_key, title, ctx, False)
 
-        sheet = self._current_sheet_tab()
-        if sheet is not None:
-            doc_key = sheet.file_path or f"sheet:{id(sheet)}"
-            title = self._tab_display_name(sheet)
-            ctx = sheet.get_ai_context()
+        if isinstance(tab, QtSpreadsheetTab):
+            doc_key = self._tab_doc_key(tab)
+            title = self._tab_clean_title(tab)
+            ctx = tab.get_ai_context()
             return (doc_key, title, ctx, True)
 
         return (None, "", "", False)
 
-    def _provide_ai_context_size(self, include_comments: bool = True) -> Tuple[Optional[str], int, bool]:
-        doc = self._current_word_tab()
-        if doc is not None:
-            doc_key = doc.file_path or doc.source_file_path or f"untitled:{id(doc)}"
-            char_count = doc.get_cached_char_count()
-            comments = list(getattr(doc, "_comments", None) or [])
+    def _extract_tab_context_size(
+        self, tab: Optional[QWidget], include_comments: bool = True
+    ) -> Tuple[Optional[str], int, bool]:
+        if isinstance(tab, WordDocumentTab):
+            doc_key = self._tab_doc_key(tab)
+            char_count = tab.get_cached_char_count()
+            comments = list(getattr(tab, "_comments", None) or [])
             if include_comments and comments:
                 for c in comments:
                     if not isinstance(c, dict):
@@ -3409,17 +3445,52 @@ class NoteProcessorWindow(QMainWindow):
                             )
             return (doc_key, char_count, False)
 
-        sheet = self._current_sheet_tab()
-        if sheet is not None:
-            doc_key = sheet.file_path or f"sheet:{id(sheet)}"
+        if isinstance(tab, QtSpreadsheetTab):
+            doc_key = self._tab_doc_key(tab)
             char_cnt = (
-                sheet.get_cached_context_char_count()
-                if hasattr(sheet, "get_cached_context_char_count")
-                else len(sheet.get_ai_context())
+                tab.get_cached_context_char_count()
+                if hasattr(tab, "get_cached_context_char_count")
+                else len(tab.get_ai_context())
             )
             return (doc_key, char_cnt, True)
 
         return (None, 0, False)
+
+    def _provide_ai_context(self, include_comments: bool = True) -> Tuple[Optional[str], str, str, bool]:
+        return self._extract_tab_context(self._current_tab(), include_comments=include_comments)
+
+    def _provide_ai_context_size(self, include_comments: bool = True) -> Tuple[Optional[str], int, bool]:
+        return self._extract_tab_context_size(self._current_tab(), include_comments=include_comments)
+
+    def _list_open_tabs_for_ai(self, include_comments: bool = True) -> List[Dict[str, Any]]:
+        tabs: List[Dict[str, Any]] = []
+        for i in range(self.tab_widget.count()):
+            w = self.tab_widget.widget(i)
+            if not isinstance(w, (WordDocumentTab, QtSpreadsheetTab)):
+                continue
+            key = self._tab_doc_key(w)
+            title = self._tab_clean_title(w)
+            _, char_count, is_sheet = self._extract_tab_context_size(w, include_comments=include_comments)
+            tabs.append(
+                {
+                    "key": key,
+                    "title": title,
+                    "is_spreadsheet": is_sheet,
+                    "char_count": int(char_count or 0),
+                }
+            )
+        return tabs
+
+    def _provide_tab_context_by_key(
+        self, tab_key: str, include_comments: bool = True
+    ) -> Optional[Tuple[Optional[str], str, str, bool]]:
+        if not tab_key:
+            return None
+        for i in range(self.tab_widget.count()):
+            w = self.tab_widget.widget(i)
+            if self._tab_doc_key(w) == tab_key:
+                return self._extract_tab_context(w, include_comments=include_comments)
+        return None
 
     def _trigger_ai_rewrite_prompt(
         self,

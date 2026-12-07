@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QSize, QThread, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QTextCursor, QTextOption
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPixmap, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -1568,6 +1569,10 @@ class AIChatDock(QDockWidget):
 
         self._context_provider: Optional[Callable[[], Tuple[Optional[str], str, str, bool]]] = None
         self._size_provider: Optional[Callable[[], Tuple[Optional[str], int, bool]]] = None
+        self._open_tabs_provider: Optional[Callable[..., List[Dict[str, Any]]]] = None
+        self._tab_context_provider: Optional[Callable[..., Optional[Tuple[Optional[str], str, str, bool]]]] = None
+        self._extra_tabs_by_chat: Dict[Optional[str], List[str]] = {}
+        self._cached_open_tabs: List[Dict[str, Any]] = []
         self._current_doc_key: Optional[str] = None
         self._is_spreadsheet: bool = False
         self._sheet_sel_label: str = "A1"
@@ -1711,7 +1716,26 @@ class AIChatDock(QDockWidget):
         self.include_history_cb.setToolTip("Include prior messages in this chat branch as conversation history")
         self.include_history_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
         ctx_row.addWidget(self.include_history_cb)
+
+        self.other_tabs_btn = QToolButton(ctx_widget)
+        self.other_tabs_btn.setText("Other Tabs ▾")
+        self.other_tabs_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.other_tabs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.other_tabs_btn.setToolTip(
+            "Optionally include content from other open document or spreadsheet tabs in this chat"
+        )
+        self.other_tabs_menu = QMenu(self.other_tabs_btn)
+        self.other_tabs_menu.aboutToShow.connect(self._populate_other_tabs_menu)
+        self.other_tabs_btn.setMenu(self.other_tabs_menu)
+        ctx_row.addWidget(self.other_tabs_btn)
+
         root.addWidget(ctx_widget)
+
+        # ---- Extra Included Tabs Pill Bar ------------------------------
+        self.extra_tabs_bar = QWidget(container)
+        self.extra_tabs_layout = _FlowLayout(self.extra_tabs_bar, margin=0, h_spacing=4, v_spacing=4)
+        self.extra_tabs_bar.setVisible(False)
+        root.addWidget(self.extra_tabs_bar)
 
         # ---- Branch bar (shown when >1 branches exist) -----------------
         self.branch_bar = QWidget(container)
@@ -1772,22 +1796,25 @@ class AIChatDock(QDockWidget):
 
         sheet_ref_layout.addStretch(1)
 
-        self.sheet_insert_ref_btn = QPushButton("+ Insert Ref", self.sheet_ref_bar)
+        self.sheet_insert_ref_btn = QPushButton("Cite Selection", self.sheet_ref_bar)
         self.sheet_insert_ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sheet_insert_ref_btn.setToolTip(
-            "Insert the selected cell, range, column, or row reference at the cursor"
+            "Insert the selected cell, range, column, or row coordinates into your chat message (does not edit the sheet)"
         )
         self.sheet_insert_ref_btn.clicked.connect(self._on_insert_sheet_ref_clicked)
         sheet_ref_layout.addWidget(self.sheet_insert_ref_btn)
 
-        self.sheet_populate_ref_btn = QPushButton("Populate...", self.sheet_ref_bar)
+        self.sheet_populate_ref_btn = QPushButton("Ask to Fill...", self.sheet_ref_bar)
         self.sheet_populate_ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sheet_populate_ref_btn.setToolTip("Draft a prompt asking AI to populate the selected cells")
+        self.sheet_populate_ref_btn.setToolTip(
+            "Draft a chat prompt asking AI to fill or compute values for the selected cells (editable before sending; does not edit the sheet directly)"
+        )
         self.sheet_populate_ref_btn.clicked.connect(self._on_populate_sheet_ref_clicked)
         sheet_ref_layout.addWidget(self.sheet_populate_ref_btn)
 
         self.sheet_ref_bar.setVisible(False)
         self._apply_sheet_ref_bar_theme()
+        self._apply_other_tabs_theme()
         root.addWidget(self.sheet_ref_bar)
 
         # ---- Attachment & Send Toggle Controls -------------------------
@@ -1845,6 +1872,227 @@ class AIChatDock(QDockWidget):
         self._size_provider = fn
         self._schedule_context_refresh(10)
 
+    def set_open_tabs_provider(
+        self,
+        fn: Optional[Callable[..., List[Dict[str, Any]]]],
+    ) -> None:
+        """Register callback returning metadata dicts for all currently open tabs."""
+        self._open_tabs_provider = fn
+        self.refresh_open_tabs()
+
+    def set_tab_context_provider(
+        self,
+        fn: Optional[Callable[..., Optional[Tuple[Optional[str], str, str, bool]]]],
+    ) -> None:
+        """Register callback returning ``(doc_key, title, context_text, is_spreadsheet)`` for a tab key."""
+        self._tab_context_provider = fn
+
+    def _query_open_tabs(self) -> List[Dict[str, Any]]:
+        if self._open_tabs_provider is None:
+            self._cached_open_tabs = []
+            return []
+        try:
+            raw = self._call_with_optional_comments(self._open_tabs_provider)
+        except Exception:
+            raw = []
+        tabs: List[Dict[str, Any]] = []
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, dict) and item.get("key"):
+                    entry = dict(item)
+                    entry["key"] = str(item["key"])
+                    entry["title"] = str(item.get("title") or "Untitled")
+                    try:
+                        entry["char_count"] = max(0, int(item.get("char_count") or 0))
+                    except (TypeError, ValueError):
+                        entry["char_count"] = 0
+                    entry["is_spreadsheet"] = bool(item.get("is_spreadsheet"))
+                    tabs.append(entry)
+        self._cached_open_tabs = tabs
+        return tabs
+
+    def get_included_other_tab_keys(self) -> List[str]:
+        """Return deduplicated open tab keys currently included in this chat."""
+        raw = list(self._extra_tabs_by_chat.get(self._current_doc_key) or [])
+        open_keys: Optional[set] = None
+        if self._open_tabs_provider is not None:
+            open_keys = {t["key"] for t in self._cached_open_tabs if t.get("key")}
+        out: List[str] = []
+        seen: set = set()
+        for k in raw:
+            if not k or k == self._current_doc_key or k in seen:
+                continue
+            if open_keys is not None and k not in open_keys:
+                continue
+            seen.add(k)
+            out.append(k)
+        return out
+
+    def _sync_other_tabs_button(self) -> None:
+        sel = self.get_included_other_tab_keys()
+        other_cnt = sum(1 for t in self._cached_open_tabs if t.get("key") != self._current_doc_key)
+        self.other_tabs_btn.setText(f"Other Tabs ({len(sel)}) ▾" if sel else "Other Tabs ▾")
+        if other_cnt == 0:
+            self.other_tabs_btn.setToolTip("No other tabs currently open")
+        else:
+            self.other_tabs_btn.setToolTip(
+                f"Include/exclude other open tabs ({len(sel)} of {other_cnt} selected)"
+            )
+        self._apply_other_tabs_theme()
+
+    def set_other_tab_included(self, tab_key: str, included: bool) -> None:
+        """Include or exclude an open tab key from the active chat's context."""
+        if not tab_key or tab_key == self._current_doc_key:
+            return
+        cur = list(self._extra_tabs_by_chat.get(self._current_doc_key) or [])
+        if included:
+            if tab_key not in cur:
+                cur.append(tab_key)
+            self._extra_tabs_by_chat[self._current_doc_key] = cur
+        else:
+            cur = [k for k in cur if k != tab_key]
+            if cur:
+                self._extra_tabs_by_chat[self._current_doc_key] = cur
+            else:
+                self._extra_tabs_by_chat.pop(self._current_doc_key, None)
+        self._sync_other_tabs_button()
+        self._rebuild_extra_tab_pills()
+        self._schedule_context_refresh(10)
+
+    def include_all_other_tabs(self) -> None:
+        """Include all currently open tabs (except the active tab) in this chat."""
+        self._query_open_tabs()
+        keys = [
+            t["key"]
+            for t in self._cached_open_tabs
+            if t.get("key") and t["key"] != self._current_doc_key
+        ]
+        if keys:
+            self._extra_tabs_by_chat[self._current_doc_key] = keys
+        else:
+            self._extra_tabs_by_chat.pop(self._current_doc_key, None)
+        self._sync_other_tabs_button()
+        self._rebuild_extra_tab_pills()
+        self._schedule_context_refresh(10)
+
+    def clear_included_other_tabs(self) -> None:
+        """Remove all extra included tabs from the active chat's context."""
+        self._extra_tabs_by_chat.pop(self._current_doc_key, None)
+        self._sync_other_tabs_button()
+        self._rebuild_extra_tab_pills()
+        self._schedule_context_refresh(10)
+
+    def refresh_open_tabs(self) -> None:
+        """Refresh open-tab metadata, prune closed tabs, and sync UI state."""
+        tabs = self._query_open_tabs()
+        if self._open_tabs_provider is not None:
+            open_keys = {t["key"] for t in tabs if t.get("key")}
+            for chat_key in list(self._extra_tabs_by_chat.keys()):
+                pruned = [
+                    k for k in self._extra_tabs_by_chat[chat_key]
+                    if k in open_keys and k != chat_key
+                ]
+                if pruned:
+                    self._extra_tabs_by_chat[chat_key] = pruned
+                else:
+                    self._extra_tabs_by_chat.pop(chat_key, None)
+        self._sync_other_tabs_button()
+        self._rebuild_extra_tab_pills()
+        self._schedule_context_refresh(10)
+
+    def _populate_other_tabs_menu(self) -> None:
+        tabs = self._query_open_tabs()
+        others = [t for t in tabs if t.get("key") and t["key"] != self._current_doc_key]
+        selected_set = set(self.get_included_other_tab_keys())
+        self.other_tabs_menu.clear()
+        if not others:
+            empty_act = QAction("No other open tabs", self.other_tabs_menu)
+            empty_act.setEnabled(False)
+            self.other_tabs_menu.addAction(empty_act)
+            return
+        for t in others:
+            badge = "[Sheet]" if t.get("is_spreadsheet") else "[Doc]"
+            tok = (int(t.get("char_count") or 0) + 3) // 4
+            tok_str = f"~{tok:,} tok" if tok < 1000 else f"~{tok / 1000.0:.1f}k tok"
+            act = QAction(f"{badge} {t.get('title') or 'Untitled'} ({tok_str})", self.other_tabs_menu)
+            act.setCheckable(True)
+            act.setChecked(t["key"] in selected_set)
+            act.toggled.connect(lambda checked, k=t["key"]: self.set_other_tab_included(k, bool(checked)))
+            self.other_tabs_menu.addAction(act)
+        if len(others) >= 2 or selected_set:
+            self.other_tabs_menu.addSeparator()
+            if len(others) >= 2 and len(selected_set) < len(others):
+                all_act = QAction("Include All Open Tabs", self.other_tabs_menu)
+                all_act.triggered.connect(self.include_all_other_tabs)
+                self.other_tabs_menu.addAction(all_act)
+            if selected_set:
+                clr_act = QAction("Clear Included Tabs", self.other_tabs_menu)
+                clr_act.triggered.connect(self.clear_included_other_tabs)
+                self.other_tabs_menu.addAction(clr_act)
+
+    def _rebuild_extra_tab_pills(self) -> None:
+        while self.extra_tabs_layout.count():
+            item = self.extra_tabs_layout.takeAt(0)
+            if item is not None:
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+
+        sel = self.get_included_other_tab_keys()
+        if not sel:
+            self.extra_tabs_bar.setVisible(False)
+            return
+
+        meta_by_key = {t["key"]: t for t in self._cached_open_tabs if t.get("key")}
+        ac = QColor(self._accent)
+        if not ac.isValid():
+            ac = QColor("#5b21b6")
+        accent_hex = ac.name()
+        if self._is_dark:
+            pill_bg = _blend_hex("#1e293b", accent_hex, 0.25)
+            pill_border = _blend_hex("#334155", accent_hex, 0.55)
+            pill_fg = "#e2e8f0"
+            rm_fg = "#94a3b8"
+            rm_hover = "#f87171"
+        else:
+            pill_bg = _blend_hex("#ffffff", accent_hex, 0.12)
+            pill_border = _blend_hex("#cbd5e1", accent_hex, 0.45)
+            pill_fg = "#1e293b"
+            rm_fg = "#475569"
+            rm_hover = "#dc2626"
+
+        self.extra_tabs_bar.setVisible(True)
+        for k in sel:
+            meta = meta_by_key.get(k) or {}
+            badge = "[Sheet]" if meta.get("is_spreadsheet") else "[Doc]"
+            title = str(meta.get("title") or k)
+
+            pill = QFrame(self.extra_tabs_bar)
+            pill.setFrameShape(QFrame.Shape.StyledPanel)
+            pill.setStyleSheet(
+                f"QFrame {{ background: {pill_bg}; border: 1px solid {pill_border}; border-radius: 10px; }}"
+            )
+            pl = QHBoxLayout(pill)
+            pl.setContentsMargins(6, 2, 4, 2)
+            pl.setSpacing(4)
+
+            lbl = QLabel(f"{badge} {title}", pill)
+            lbl.setStyleSheet(f"border: none; background: transparent; font-size: 11px; color: {pill_fg};")
+            pl.addWidget(lbl)
+
+            rm_btn = QPushButton("✕", pill)
+            rm_btn.setFixedSize(16, 16)
+            rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm_btn.setToolTip(f"Exclude {title} from this chat")
+            rm_btn.setStyleSheet(
+                f"QPushButton {{ border: none; padding: 0px; background: transparent; font-size: 10px; color: {rm_fg}; }}"
+                f"QPushButton:hover {{ color: {rm_hover}; }}"
+            )
+            rm_btn.clicked.connect(lambda _checked=False, key=k: self.set_other_tab_included(key, False))
+            pl.addWidget(rm_btn)
+
+            self.extra_tabs_layout.addWidget(pill)
+
     def apply_theme(self, dark: bool, accent: Optional[str] = None) -> None:
         """Apply light or dark theme styling to the AI dock and message feed."""
         self._is_dark = bool(dark)
@@ -1865,9 +2113,68 @@ class AIChatDock(QDockWidget):
             f"QPushButton:hover {{ background: {btn_hover}; }}"
         )
         self._apply_sheet_ref_bar_theme()
+        self._apply_other_tabs_theme()
         self._refresh_context_meter()
+        self._rebuild_extra_tab_pills()
         self._rebuild_attachment_pills()
         self._render_messages()
+
+    def _apply_other_tabs_theme(self) -> None:
+        """Apply light/dark contrast styling to the Other Tabs dropdown button and menu."""
+        ac = QColor(self._accent)
+        if not ac.isValid():
+            ac = QColor("#5b21b6")
+        accent_hex = ac.name()
+        has_selected = bool(self.get_included_other_tab_keys())
+
+        if self._is_dark:
+            menu_bg = "#1e293b"
+            menu_fg = "#e2e8f0"
+            menu_border = "#334155"
+            menu_sel_bg = _blend_hex("#1e293b", accent_hex, 0.35)
+            menu_dis_fg = "#64748b"
+            if has_selected:
+                btn_bg = _blend_hex("#1e293b", accent_hex, 0.28)
+                btn_border = _blend_hex("#475569", accent_hex, 0.65)
+                btn_fg = "#f8fafc"
+                btn_hover = _blend_hex("#1e293b", accent_hex, 0.40)
+            else:
+                btn_bg = "#1e293b"
+                btn_border = "#475569"
+                btn_fg = "#e2e8f0"
+                btn_hover = "#334155"
+        else:
+            menu_bg = "#ffffff"
+            menu_fg = "#0f172a"
+            menu_border = "#cbd5e1"
+            menu_sel_bg = _blend_hex("#ffffff", accent_hex, 0.16)
+            menu_dis_fg = "#94a3b8"
+            if has_selected:
+                btn_bg = _blend_hex("#ffffff", accent_hex, 0.14)
+                btn_border = _blend_hex("#cbd5e1", accent_hex, 0.55)
+                btn_fg = "#0f172a"
+                btn_hover = _blend_hex("#ffffff", accent_hex, 0.22)
+            else:
+                btn_bg = "#ffffff"
+                btn_border = "#cbd5e1"
+                btn_fg = "#0f172a"
+                btn_hover = "#f1f5f9"
+
+        weight = "600" if has_selected else "normal"
+        self.other_tabs_btn.setStyleSheet(
+            f"QToolButton {{ background: {btn_bg}; color: {btn_fg}; "
+            f"border: 1px solid {btn_border}; border-radius: 4px; "
+            f"padding: 2px 8px; font-size: 11px; font-weight: {weight}; }}"
+            f"QToolButton:hover {{ background: {btn_hover}; }}"
+            f"QToolButton::menu-indicator {{ image: none; }}"
+        )
+        self.other_tabs_menu.setStyleSheet(
+            f"QMenu {{ background: {menu_bg}; color: {menu_fg}; border: 1px solid {menu_border}; padding: 4px; }}"
+            f"QMenu::item {{ padding: 4px 10px; border-radius: 3px; }}"
+            f"QMenu::item:selected {{ background: {menu_sel_bg}; color: {menu_fg}; }}"
+            f"QMenu::item:disabled {{ color: {menu_dis_fg}; }}"
+            f"QMenu::separator {{ height: 1px; background: {menu_border}; margin: 4px 6px; }}"
+        )
 
     def _apply_sheet_ref_bar_theme(self) -> None:
         """Apply light/dark styling to the spreadsheet selection reference bar."""
@@ -1909,8 +2216,12 @@ class AIChatDock(QDockWidget):
         self._sheet_sel_coord_ref = (coord_ref or self._sheet_sel_label).strip() or self._sheet_sel_label
         self.sheet_sel_info_label.setText(f"Selection: {self._sheet_sel_label}")
         self.sheet_sel_info_label.setToolTip(f"Active spreadsheet selection: {self._sheet_sel_label}")
-        self.sheet_insert_ref_btn.setToolTip(f"Insert '{self._sheet_sel_label}' into prompt")
-        self.sheet_populate_ref_btn.setToolTip(f"Ask AI to populate {self._sheet_sel_label}")
+        self.sheet_insert_ref_btn.setToolTip(
+            f"Insert '{self._sheet_sel_label}' into your chat prompt (does not edit the sheet)"
+        )
+        self.sheet_populate_ref_btn.setToolTip(
+            f"Draft a prompt asking AI to fill or compute {self._sheet_sel_label} (editable before sending)"
+        )
 
     def stage_spreadsheet_prompt(self, text: str, append_at_cursor: bool = False) -> None:
         """Stage a spreadsheet reference or template prompt into the chat input box."""
@@ -2073,6 +2384,7 @@ class AIChatDock(QDockWidget):
             self._sync_generation_ui()
         else:
             self._render_messages()
+        self.refresh_open_tabs()
         self._schedule_context_refresh(10)
 
     def migrate_document_key(self, old_key: str, new_key: str) -> None:
@@ -2096,6 +2408,27 @@ class AIChatDock(QDockWidget):
             if d_key == old_key:
                 notices = self._pending_notices.pop(key)
                 self._pending_notices.setdefault((new_key, b_id), []).extend(notices)
+        old_extra = self._extra_tabs_by_chat.pop(old_key, None)
+        if old_extra:
+            merged = list(self._extra_tabs_by_chat.get(new_key) or [])
+            for k in old_extra:
+                if k and k != new_key and k not in merged:
+                    merged.append(k)
+            if merged:
+                self._extra_tabs_by_chat[new_key] = merged
+        for chat_key in list(self._extra_tabs_by_chat.keys()):
+            updated: List[str] = []
+            seen_k: set = set()
+            for k in self._extra_tabs_by_chat[chat_key]:
+                mapped = new_key if k == old_key else k
+                if mapped and mapped != chat_key and mapped not in seen_k:
+                    seen_k.add(mapped)
+                    updated.append(mapped)
+            if updated:
+                self._extra_tabs_by_chat[chat_key] = updated
+            else:
+                self._extra_tabs_by_chat.pop(chat_key, None)
+        self.refresh_open_tabs()
         if was_current:
             self._refresh_branch_bar()
             self._schedule_context_refresh(10)
@@ -2299,12 +2632,34 @@ class AIChatDock(QDockWidget):
             else:
                 att_tokens += _tok(att.get("content", ""))
         image_tokens = img_count * 258
+
+        tabs_meta = self._cached_open_tabs
+        if not tabs_meta and self._open_tabs_provider is not None:
+            tabs_meta = self._query_open_tabs()
+        meta_by_key = {t["key"]: t for t in tabs_meta if t.get("key")}
+        sel_keys = self.get_included_other_tab_keys()
+        other_tabs_tokens = sum(
+            _tok_from_len(meta_by_key[k].get("char_count", 0))
+            for k in sel_keys
+            if k in meta_by_key
+        )
+
         draft_tokens = _tok(self.input_edit.toPlainText())
 
-        total = system_tokens + doc_tokens + history_tokens + att_tokens + image_tokens + draft_tokens
+        total = (
+            system_tokens
+            + doc_tokens
+            + other_tabs_tokens
+            + history_tokens
+            + att_tokens
+            + image_tokens
+            + draft_tokens
+        )
         return {
             "system": system_tokens,
             "doc": doc_tokens,
+            "other_tabs": other_tabs_tokens,
+            "other_tabs_count": len(sel_keys),
             "history": history_tokens,
             "attachments": att_tokens,
             "images": image_tokens,
@@ -2329,6 +2684,7 @@ class AIChatDock(QDockWidget):
         self.token_meter_label.setToolTip(
             f"System: ~{est['system']:,}\n"
             f"Active Document{doc_suffix}: ~{est['doc']:,}\n"
+            f"Other Tabs ({est.get('other_tabs_count', 0)}): ~{est.get('other_tabs', 0):,}\n"
             f"History{hist_suffix}: ~{est['history']:,}\n"
             f"Attachments: ~{est['attachments']:,}\n"
             f"Images: ~{est['images']:,}\n"
@@ -2893,6 +3249,35 @@ class AIChatDock(QDockWidget):
                 header = f"[Current Document: {doc_title}]" if doc_title else "[Current Document]"
                 prompt_parts.append(f"{header}\n{ctx_text}\n[End Document]\n\n")
 
+        ref_names: List[str] = []
+        other_keys = self.get_included_other_tab_keys()
+        if other_keys and self._tab_context_provider is not None:
+            inc_comments = (
+                bool(self.include_comments_cb.isChecked())
+                if hasattr(self, "include_comments_cb")
+                else True
+            )
+            for k in other_keys:
+                res = None
+                try:
+                    try:
+                        res = self._tab_context_provider(k, inc_comments)
+                    except TypeError:
+                        res = self._tab_context_provider(k)
+                except Exception:
+                    res = None
+                if isinstance(res, tuple) and len(res) == 4:
+                    _, t_title, t_ctx, t_is_sheet = res
+                    if t_ctx:
+                        kind = "Spreadsheet" if t_is_sheet else "Document"
+                        hdr = (
+                            f"[Referenced Open Tab ({kind}): {t_title}]"
+                            if t_title
+                            else f"[Referenced Open Tab ({kind})]"
+                        )
+                        prompt_parts.append(f"{hdr}\n{t_ctx}\n[End Referenced Tab]\n\n")
+                        ref_names.append(t_title or k)
+
         display_msg = message
         if attachments:
             names = ", ".join(a["name"] for a in attachments)
@@ -2902,6 +3287,10 @@ class AIChatDock(QDockWidget):
                     msg_images.append(att["content"])
                 else:
                     prompt_parts.append(f"\n[Attached File: {att['name']}]\n{att['content']}\n[End File]\n")
+
+        if ref_names:
+            ref_line = f"[Referenced Tabs: {', '.join(ref_names)}]"
+            display_msg = f"{display_msg}\n{ref_line}" if display_msg else ref_line
 
         prompt_parts.append(message)
         api_history.append({"role": "user", "content": "".join(prompt_parts)})
