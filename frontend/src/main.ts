@@ -251,6 +251,7 @@ function sanitizeProseMirrorNode(node: any): any {
 // Editor Initialization
 // ---------------------------------------------------------------------------
 
+let selectionFrame = 0;
 const editor = new Editor({
   element: document.getElementById('editor') as HTMLElement,
   extensions: [
@@ -334,8 +335,6 @@ const editor = new Editor({
     content: [{ type: 'paragraph' }],
   },
   onUpdate: () => {
-    lastCanUndo = editor.can().undo();
-    lastCanRedo = editor.can().redo();
     syncResolvedCommentDOM();
     if (!suppressDirty) {
       isDirty = true;
@@ -345,12 +344,17 @@ const editor = new Editor({
     syncRulerFromEditor();
   },
   onSelectionUpdate: () => {
-    updatePageCountEstimate();
-    emitSelectionState();
-    updateFloatingReviewBar();
-    updateFloatingImageBar();
-    updateFloatingShapeBar();
-    syncRulerFromEditor();
+    if (selectionFrame) return;
+    selectionFrame = window.requestAnimationFrame(() => {
+      selectionFrame = 0;
+      if (editor.isDestroyed) return;
+      updatePageCountEstimate();
+      emitSelectionState();
+      updateFloatingReviewBar();
+      updateFloatingImageBar();
+      updateFloatingShapeBar();
+      syncRulerFromEditor();
+    });
   },
 });
 
@@ -739,7 +743,7 @@ function extractStats(): {
 
 function emitSelectionState(): void {
   const { from, to } = editor.state.selection;
-  const selectedText = from === to ? '' : editor.state.doc.textBetween(from, to, '\n', ' ').slice(0, 8000);
+  const selectedText = from === to ? '' : editor.state.doc.textBetween(from, Math.min(to, from + 8000), '\n', ' ').slice(0, 8000);
   const marksInfo = inspectMarksAtCursor();
 
   const tsAttrs = editor.getAttributes('textStyle') || {};
@@ -819,6 +823,10 @@ function flushHeavyDocumentScans(): void {
 }
 
 function emitDocumentDerivedUpdates(immediate = true): void {
+  if (selectionFrame) {
+    window.cancelAnimationFrame(selectionFrame);
+    selectionFrame = 0;
+  }
   lastCanUndo = editor.can().undo();
   lastCanRedo = editor.can().redo();
   updatePageCountEstimate();

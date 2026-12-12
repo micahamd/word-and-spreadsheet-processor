@@ -8,6 +8,7 @@ Reuses the headless ``FormulaEngine``, coordinate utilities, and
 from __future__ import annotations
 
 import copy
+from time import perf_counter
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -1339,6 +1340,10 @@ class QtSpreadsheetTab(QWidget):
         self._zoom_pct: int = 100
         self._base_font_pt: float = 9.5
 
+        self._summary_timer = QTimer(self)
+        self._summary_timer.setSingleShot(True)
+        self._summary_timer.timeout.connect(self._continue_summary)
+        self._summary = None
         self._sel_timer = QTimer(self)
         self._sel_timer.setSingleShot(True)
         self._sel_timer.setInterval(16)
@@ -2388,9 +2393,47 @@ class QtSpreadsheetTab(QWidget):
         self.formula_edit.setText(self.engine.get_raw(r, c))
 
     def _emit_selection_info(self) -> None:
+        self._summary_timer.stop()
+        self._summary = None
         self._sel_timer.start()
 
+    def _continue_summary(self):
+        if self._summary is None:
+            return
+        try:
+            result = next(self._summary)
+        except (StopIteration, RuntimeError):
+            self._summary = None
+            return
+        if result is None:
+            self._summary_timer.start(1)
+        else:
+            self._summary = None
+            self.selectionInfoChanged.emit(result)
+
+    def _summarize(self, bounds, ref):
+        (r0, c0), (r1, c1) = bounds
+        area = (r1 - r0 + 1) * (c1 - c0 + 1)
+        engine = self.engine
+        coords = (engine.raw_cells if area > max(64, len(engine.raw_cells))
+                  else ((r, c) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)))
+        count, total = 0, 0.0
+        deadline = perf_counter() + 0.003
+        for r, c in coords:
+            if perf_counter() >= deadline:
+                yield None
+                deadline = perf_counter() + 0.003
+            if r0 <= r <= r1 and c0 <= c <= c1:
+                value = engine.get_value(r, c)
+                if type(value) in (int, float):
+                    count += 1
+                    total += value
+        yield (f"{ref} | Count: {count} | Sum: {total:,.4g} | Avg: {total/count:,.4g}"
+               if count else f"{ref} ({area} cells)")
+
     def _flush_selection_info(self) -> None:
+        self._summary_timer.stop()
+        self._summary = None
         if self._sel_timer.isActive():
             self._sel_timer.stop()
         sel_info = self.get_selection_info_dict()
@@ -2403,26 +2446,12 @@ class QtSpreadsheetTab(QWidget):
             info = f"{ref}: {disp}" if disp else ref
         else:
             ref = sel_info["ref"]
-            area = (max_r - min_r + 1) * (max_c - min_c + 1)
-            nums: List[float] = []
-            if area > max(64, len(self.engine.raw_cells)):
-                for r, c in self.engine.raw_cells.keys():
-                    if min_r <= r <= max_r and min_c <= c <= max_c:
-                        v = self.engine.get_value(r, c)
-                        if isinstance(v, (int, float)) and not isinstance(v, bool):
-                            nums.append(float(v))
-            else:
-                for r in range(min_r, max_r + 1):
-                    for c in range(min_c, max_c + 1):
-                        v = self.engine.get_value(r, c)
-                        if isinstance(v, (int, float)) and not isinstance(v, bool):
-                            nums.append(float(v))
-            if nums:
-                total = sum(nums)
-                avg = total / len(nums)
-                info = f"{ref} | Count: {len(nums)} | Sum: {total:,.4g} | Avg: {avg:,.4g}"
-            else:
-                info = f"{ref} ({area} cells)"
+            self._summary = self._summarize(sel_info["bounds"], ref)
+            self.selectionStateChanged.emit(self._build_selection_state(sel_info))
+            self._continue_summary()
+            if self._summary is not None:
+                self.selectionInfoChanged.emit(f"{ref} | Calculating…")
+            return
         self.selectionInfoChanged.emit(info)
         self.selectionStateChanged.emit(self._build_selection_state(sel_info))
 

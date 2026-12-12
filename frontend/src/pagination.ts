@@ -101,15 +101,14 @@ export function getPageCount(): number {
 export function getCurrentPage(selectionPos: number): number {
   if (!currentPageRanges.length) return 1;
   const pos = Math.max(0, Number(selectionPos) || 0);
-  for (let i = currentPageRanges.length - 1; i >= 0; i -= 1) {
-    const r = currentPageRanges[i];
-    if (pos >= r.from && pos < r.to) {
-      return r.page;
-    }
+  let low = 0;
+  let high = currentPageRanges.length;
+  while (low + 1 < high) {
+    const mid = (low + high) >>> 1;
+    if (currentPageRanges[mid].from <= pos) low = mid;
+    else high = mid;
   }
-  const last = currentPageRanges[currentPageRanges.length - 1];
-  if (pos >= last.from) return last.page;
-  return currentPageRanges[0].page;
+  return currentPageRanges[low].page;
 }
 
 export function refreshPagination(view?: EditorView): void {
