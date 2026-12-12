@@ -508,7 +508,7 @@ class NoteProcessorWindow(QMainWindow):
         self._wire_signals()
         self.recovery = None
         if not self._headless:
-            from .recovery import Recovery
+            from qt_app.recovery import Recovery
             self.recovery = Recovery(self)
         init_view_mode = str(self.settings.get("view_mode") or "print")
         self.ribbon.syncViewMode(init_view_mode)

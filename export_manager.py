@@ -28,10 +28,14 @@ except ImportError:
 
 # Try to import weasyprint for PDF
 try:
+    _pdf_runtime = Path(__file__).resolve().parent / "runtime" / "pdf"
+    if os.name == "nt" and _pdf_runtime.is_dir():
+        os.environ.setdefault("WEASYPRINT_DLL_DIRECTORIES", str(_pdf_runtime / "bin"))
+        os.environ.setdefault("FONTCONFIG_FILE", str(_pdf_runtime / "fonts.conf"))
     import weasyprint
     from weasyprint import HTML as WeasyprintHTML
     WEASYPRINT_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):
     weasyprint = None
     WEASYPRINT_AVAILABLE = False
 

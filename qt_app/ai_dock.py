@@ -1745,7 +1745,6 @@ class AIChatDock(QDockWidget):
 
         self.include_comments_cb = QCheckBox("Include Comments", ctx_widget)
         self.include_comments_cb.setChecked(self.settings.provider not in ("openai", "codex"))
-        self.include_comments_cb.setEnabled(self.include_doc_cb.isChecked())
         self.include_comments_cb.setToolTip("Include document comments, reply threads, and inline comment anchors in AI prompts")
         self.include_comments_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
         ctx_row.addWidget(self.include_comments_cb)
@@ -2406,13 +2405,11 @@ class AIChatDock(QDockWidget):
             self.busyStateChanged.emit(False, f"AI Assistant: {final_note}")
 
     def _on_include_doc_toggled(self, checked: bool) -> None:
-        self.include_comments_cb.setEnabled(bool(checked))
         self._schedule_context_refresh(10)
 
     def on_active_document_changed(self, doc_key: Optional[str], is_spreadsheet: bool = False) -> None:
         """Switch active document history and refresh sheet/doc context."""
         self._is_spreadsheet = bool(is_spreadsheet)
-        self.include_comments_cb.setVisible(True)
         self.include_doc_cb.setText("Include Sheet" if self._is_spreadsheet else "Include Document")
         self.sheet_ref_bar.setVisible(self._is_spreadsheet)
         if doc_key != self._current_doc_key:
@@ -2967,7 +2964,7 @@ class AIChatDock(QDockWidget):
             self.feed_layout.insertWidget(self.feed_layout.count() - 1, card)
 
         self._sync_feed_width()
-        QTimer.singleShot(0, self._scroll_to_bottom)
+        QTimer.singleShot(0, self, self._scroll_to_bottom)
 
     def _create_card(
         self,
@@ -3308,7 +3305,7 @@ class AIChatDock(QDockWidget):
         prompt_parts: List[str] = []
 
         owner = (self._current_doc_key, self._active_branch_id)
-        refs = list(dict.fromkeys(k for k in self.get_included_other_tab_keys() if k and k != owner[0]))
+        refs = self.get_included_other_tab_keys()
         sources = ([owner[0]] if self.include_doc_cb.isChecked() and owner[0] else []) + refs
         limit = 0 if self.full_cb.isChecked() else 48000 // max(1, len(sources))
         ref_names, coverage = [], []

@@ -4,11 +4,41 @@ MarkItDown Word & Spreadsheet Processor brings a Word-style document editor, an 
 
 ---
 
+## Windows x64 preview
+
+Launch `NoteProcessor.exe` from the extracted NoteProcessor folder. Keep the runtime and assets beside it. This is an unsigned personal build. Provider accounts, command-line clients such as Codex, local model servers and the initial Reverb model download remain external. No personal configuration or voices are part of the package.
+
+### AI context
+
+Select reference documents or workbooks under **Other Tabs** and refer to them by their displayed names. The tab owning the chat is the edit target. Review proposed changes before applying. **Include Comments** sends threads and inline anchors. **Tracked changes** also sends deleted text and revision metadata. Chat history can contain previously shared content, so disable history when a new request must exclude it.
+
+For large inputs, the app divides a target of 48,000 characters among the selected tabs. It ranks headings, text, named sheets, cell addresses and selections locally for each request. The outline uses editor headings. Headings and block numbers can change after editing. You can ask ordinary questions without adding markers. Hover over **Last input** for estimated text tokens and coverage. **Full text** bypasses local selection and can exceed a provider limit. Images and provider-specific overhead are outside that estimate.
+
+### Save and recovery
+
+Unchanged DOCX files and simple text edits with an unambiguous mapping can retain the original Word package. Other changes use the existing converter, which may lose unsupported Word features. Check important files in Word. The first overwrite of an existing Office file keeps an original copy alongside it. Unsaved tabs are periodically copied to `%USERPROFILE%\.markitdown_recovery` as local, unencrypted files. After an interruption, open a recovered copy under a new name, discard it or defer the decision. Work since the last snapshot can be lost.
+
+### Build and smoke test
+
+Use a clean virtual environment with 64-bit CPython 3.13, Tcl/Tk and the Windows .NET Framework C# compiler. The checked-in editor assets are included. From the project root in PowerShell, run
+
+```powershell
+python -m pip install -r requirements.txt zstandard
+python tools/pdf_runtime.py
+python tools/build_windows.py --zip
+```
+
+The builder copies the environment's packages. Use a dedicated environment. The PDF helper downloads MSYS2 UCRT64 dependencies and checks the archives against the repository index. Start with an unused dist/NoteProcessor directory. Use --refresh to retest an existing runtime after source changes only. The test uses isolated temporary files and an offline chat client. Run it separately with
+
+```powershell
+.\dist\NoteProcessor\runtime\python.exe -E -s -B .\dist\NoteProcessor\tools\windows_smoke.py
+```
+
 ## What You Can Do
 
 ### Documents
 
-- **Page Views & Ribbon**: Write in a visual page layout with **Print Layout** and **Continuous** views, organized under a collapsible two-tab ribbon.
+- **Page Views & Ribbon**: Write in a visual page layout with **Print Layout** and **Continuous** views, organized under a collapsible ribbon.
 - **Formatting & Layout**: Style fonts, colors, sizes, and paragraphs, and work smoothly with interactive tables.
 - **Images & Shapes**: Insert resizable and rotatable images alongside custom lines and shapes right on the page.
 - **Reviewing & Proofing**: Check spelling as you write, add and manage document comments, and review edits with **Track Changes**.
