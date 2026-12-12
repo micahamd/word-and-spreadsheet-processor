@@ -19,19 +19,7 @@ from core.docx_ast import (
     normalize_shape_attrs,
 )
 
-try:
-    from markitdown import MarkItDown
-    MARKITDOWN_AVAILABLE = True
-except ImportError:
-    MarkItDown = None  # type: ignore
-    MARKITDOWN_AVAILABLE = False
 
-try:
-    from document_image_extractor import DocumentImageExtractor
-    IMAGE_EXTRACTOR_AVAILABLE = True
-except ImportError:
-    DocumentImageExtractor = None  # type: ignore
-    IMAGE_EXTRACTOR_AVAILABLE = False
 
 try:
     from text_cleaner import clean_document
@@ -1605,11 +1593,25 @@ def import_any_document_to_prosemirror(filepath: str) -> dict:
                 text = f.read()
             return markdown_to_prosemirror(text, base_path=base_dir)
         except UnicodeDecodeError:
-            if not MARKITDOWN_AVAILABLE:
+            from importlib.util import find_spec
+            if find_spec('markitdown') is None:
                 with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                     text = f.read()
                 return markdown_to_prosemirror(text, base_path=base_dir)
 
+    try:
+        from markitdown import MarkItDown
+        MARKITDOWN_AVAILABLE = True
+    except ImportError:
+        MarkItDown = None  # type: ignore
+        MARKITDOWN_AVAILABLE = False
+
+    try:
+        from document_image_extractor import DocumentImageExtractor
+        IMAGE_EXTRACTOR_AVAILABLE = True
+    except ImportError:
+        DocumentImageExtractor = None  # type: ignore
+        IMAGE_EXTRACTOR_AVAILABLE = False
     if not MARKITDOWN_AVAILABLE:
         raise RuntimeError(f"MarkItDown is required to import '{ext}' files.")
 

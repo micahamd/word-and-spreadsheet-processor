@@ -65,37 +65,23 @@ except ImportError:
     ImageGrab = None
     PIL_AVAILABLE = False
 
-# Try to import Anthropic
-try:
-    import anthropic
-    ANTHROPIC_AVAILABLE = True
-except ImportError:
-    ANTHROPIC_AVAILABLE = False
-    print("Warning: anthropic not installed. Install with: pip install anthropic")
+# Avoid importing every provider's generated SDK on desktop startup.
+from importlib import import_module
+from importlib.util import find_spec
 
-# Try to import Google Gemini
-try:
-    from google import genai
-    GEMINI_AVAILABLE = True
-except ImportError:
-    GEMINI_AVAILABLE = False
-    print("Warning: google-genai not installed. Install with: pip install google-genai")
 
-# Try to import Ollama
-try:
-    import ollama
-    OLLAMA_AVAILABLE = True
-except ImportError:
-    OLLAMA_AVAILABLE = False
-    print("Warning: ollama not installed. Install with: pip install ollama")
+def _available(name):
+    try:
+        return find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
 
-# OpenAI Responses and DeepSeek share the optional OpenAI SDK.
-try:
-    from openai import OpenAI
-    OPENAI_AVAILABLE = True
-except ImportError:
-    OPENAI_AVAILABLE = False
-    print("Warning: openai not installed. Install with: pip install openai")
+
+ANTHROPIC_AVAILABLE = _available("anthropic")
+GEMINI_AVAILABLE = _available("google.genai")
+OLLAMA_AVAILABLE = _available("ollama")
+OPENAI_AVAILABLE = _available("openai")
+
 
 # Import requests for Ollama connectivity check
 try:
@@ -1579,7 +1565,7 @@ class AnthropicClient(LLMClient):
         self._cached_models = None
         self._client_api_key = None
         if ANTHROPIC_AVAILABLE and api_key:
-            self.client = anthropic.Anthropic(api_key=api_key)
+            self.client = import_module("anthropic").Anthropic(api_key=api_key)
             self._client_api_key = api_key
     
     def _convert_messages_to_api_format(self, messages: List[ChatMessage]) -> List[Dict]:
@@ -1629,7 +1615,7 @@ class AnthropicClient(LLMClient):
         """Send messages to Claude and get response"""
         if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
             if ANTHROPIC_AVAILABLE and self.api_key:
-                self.client = anthropic.Anthropic(api_key=self.api_key)
+                self.client = import_module("anthropic").Anthropic(api_key=self.api_key)
                 self._client_api_key = self.api_key
             else:
                 raise ValueError("Anthropic client not initialized. Check API key.")
@@ -1661,11 +1647,11 @@ class AnthropicClient(LLMClient):
                     temperature=temperature,
                 )
                 return response.content[0].text
-        except anthropic.APIConnectionError:
+        except import_module("anthropic").APIConnectionError:
             raise ConnectionError("Failed to connect to Anthropic API. Check your internet connection.")
-        except anthropic.AuthenticationError:
+        except import_module("anthropic").AuthenticationError:
             raise ValueError("Invalid API key. Please check your Anthropic API key.")
-        except anthropic.RateLimitError:
+        except import_module("anthropic").RateLimitError:
             raise RuntimeError("Rate limit exceeded. Please wait before sending more messages.")
         except Exception as e:
             raise RuntimeError(f"API error: {str(e)}")
@@ -1710,11 +1696,11 @@ class AnthropicClient(LLMClient):
                     temperature=temperature,
                 )
                 return response.content[0].text
-        except anthropic.APIConnectionError:
+        except import_module("anthropic").APIConnectionError:
             raise ConnectionError("Failed to connect to Anthropic API.")
-        except anthropic.AuthenticationError:
+        except import_module("anthropic").AuthenticationError:
             raise ValueError("Invalid API key.")
-        except anthropic.RateLimitError:
+        except import_module("anthropic").RateLimitError:
             raise RuntimeError("Rate limit exceeded.")
         except Exception as e:
             raise RuntimeError(f"API error: {str(e)}")
@@ -1759,7 +1745,7 @@ class AnthropicClient(LLMClient):
         if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
             # Reinitialize client if API key was updated
             if ANTHROPIC_AVAILABLE and self.api_key:
-                self.client = anthropic.Anthropic(api_key=self.api_key)
+                self.client = import_module("anthropic").Anthropic(api_key=self.api_key)
                 self._client_api_key = self.api_key
             else:
                 raise ValueError("Anthropic client not initialized. Check API key.")
@@ -1843,7 +1829,7 @@ class AnthropicClient(LLMClient):
             stream_kwargs = {
                 "model": model_name,
                 "messages": api_messages,
-                "system": system_prompt if system_prompt else anthropic.NOT_GIVEN,
+                "system": system_prompt if system_prompt else import_module("anthropic").NOT_GIVEN,
                 "max_tokens": safe_max_tokens,
                 "temperature": temperature,
             }
@@ -1859,11 +1845,11 @@ class AnthropicClient(LLMClient):
             with self.client.messages.stream(**stream_kwargs) as stream:
                 for text in stream.text_stream:
                     yield text
-        except anthropic.APIConnectionError:
+        except import_module("anthropic").APIConnectionError:
             raise ConnectionError("Failed to connect to Anthropic API.")
-        except anthropic.AuthenticationError:
+        except import_module("anthropic").AuthenticationError:
             raise ValueError("Invalid API key.")
-        except anthropic.RateLimitError:
+        except import_module("anthropic").RateLimitError:
             raise RuntimeError("Rate limit exceeded.")
         except Exception as e:
             raise RuntimeError(f"API error: {str(e)}")
@@ -1908,9 +1894,9 @@ class AnthropicClient(LLMClient):
                 max_tokens=10
             )
             return True, "Connection successful!"
-        except anthropic.AuthenticationError:
+        except import_module("anthropic").AuthenticationError:
             return False, "Invalid API key"
-        except anthropic.APIConnectionError:
+        except import_module("anthropic").APIConnectionError:
             return False, "Could not connect to API"
         except Exception as e:
             return False, f"Error: {str(e)}"
@@ -1937,7 +1923,7 @@ class GeminiClient(LLMClient):
         self._cached_models = None
         self._client_api_key = None
         if GEMINI_AVAILABLE and api_key:
-            self.client = genai.Client(api_key=api_key)
+            self.client = import_module("google.genai").Client(api_key=api_key)
             self._client_api_key = api_key
     
     def _convert_messages_to_api_format(self, messages: List[ChatMessage]) -> List[Dict]:
@@ -1985,7 +1971,7 @@ class GeminiClient(LLMClient):
         """Send messages to Gemini and get response"""
         if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
             if GEMINI_AVAILABLE and self.api_key:
-                self.client = genai.Client(api_key=self.api_key)
+                self.client = import_module("google.genai").Client(api_key=self.api_key)
                 self._client_api_key = self.api_key
             else:
                 raise ValueError("Gemini client not initialized. Check API key.")
@@ -2012,7 +1998,7 @@ class GeminiClient(LLMClient):
                 response = self.client.models.generate_content_stream(
                     model="gemini-2.5-flash",  # Will be overridden
                     contents=api_messages,
-                    config=genai.types.GenerateContentConfig(
+                    config=import_module("google.genai").types.GenerateContentConfig(
                         system_instruction=system_prompt if system_prompt else None,
                         **gen_config
                     )
@@ -2027,7 +2013,7 @@ class GeminiClient(LLMClient):
                 response = self.client.models.generate_content(
                     model="gemini-2.5-flash",
                     contents=api_messages,
-                    config=genai.types.GenerateContentConfig(
+                    config=import_module("google.genai").types.GenerateContentConfig(
                         system_instruction=system_prompt if system_prompt else None,
                         **gen_config
                     )
@@ -2082,7 +2068,7 @@ class GeminiClient(LLMClient):
         if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
             # Reinitialize client if API key was updated
             if GEMINI_AVAILABLE and self.api_key:
-                self.client = genai.Client(api_key=self.api_key)
+                self.client = import_module("google.genai").Client(api_key=self.api_key)
                 self._client_api_key = self.api_key
             else:
                 raise ValueError("Gemini client not initialized. Check API key.")
@@ -2138,7 +2124,7 @@ class GeminiClient(LLMClient):
             response = self.client.models.generate_content_stream(
                 model=full_model_name,
                 contents=api_contents,
-                config=genai.types.GenerateContentConfig(
+                config=import_module("google.genai").types.GenerateContentConfig(
                     system_instruction=system_prompt if system_prompt else None,
                     **gen_config
                 )
@@ -2217,7 +2203,7 @@ class OllamaClient(LLMClient):
         self._ollama_client = None
 
         if OLLAMA_AVAILABLE:
-            client_cls = getattr(ollama, 'Client', None)
+            client_cls = getattr(import_module("ollama"), 'Client', None)
             if client_cls is not None:
                 try:
                     self._ollama_client = client_cls(host=self.base_url)
@@ -2229,14 +2215,14 @@ class OllamaClient(LLMClient):
         if self._ollama_client is not None:
             return self._ollama_client
         if OLLAMA_AVAILABLE:
-            client_cls = getattr(ollama, 'Client', None)
+            client_cls = getattr(import_module("ollama"), 'Client', None)
             if client_cls is not None:
                 try:
                     self._ollama_client = client_cls(host=self.base_url)
                     return self._ollama_client
                 except Exception:
                     pass
-        return ollama
+        return import_module("ollama")
     
     def _convert_messages_to_api_format(self, messages: List[ChatMessage]) -> List[Dict]:
         """Convert ChatMessage objects to Ollama API format"""
@@ -2472,7 +2458,7 @@ class DeepSeekClient(LLMClient):
         
         if OPENAI_AVAILABLE and api_key:
             try:
-                self.client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+                self.client = import_module("openai").OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
                 self._client_api_key = api_key
             except Exception as e:
                 print(f"Error initializing DeepSeek client: {e}")
@@ -2518,7 +2504,7 @@ class DeepSeekClient(LLMClient):
         """Send a message and get a response"""
         if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
             if OPENAI_AVAILABLE and self.api_key:
-                self.client = OpenAI(api_key=self.api_key, base_url="https://api.deepseek.com")
+                self.client = import_module("openai").OpenAI(api_key=self.api_key, base_url="https://api.deepseek.com")
                 self._client_api_key = self.api_key
             else:
                 raise ValueError("DeepSeek client not initialized. Check API key.")
@@ -2587,7 +2573,7 @@ class DeepSeekClient(LLMClient):
         if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
             # Reinitialize client if API key was updated
             if OPENAI_AVAILABLE and self.api_key:
-                self.client = OpenAI(api_key=self.api_key, base_url="https://api.deepseek.com")
+                self.client = import_module("openai").OpenAI(api_key=self.api_key, base_url="https://api.deepseek.com")
                 self._client_api_key = self.api_key
             else:
                 raise ValueError("DeepSeek client not initialized.")
@@ -4150,7 +4136,7 @@ class ResponsesClient(_AssistantClient):
             raise RuntimeError("Install openai>=1.68 to use the OpenAI provider.")
         if not self.api_key:
             raise ValueError("Configure an OpenAI API key in AI Settings.")
-        return OpenAI(api_key=self.api_key, timeout=60, max_retries=1)
+        return import_module("openai").OpenAI(api_key=self.api_key, timeout=60, max_retries=1)
 
     def get_available_models(self):
         with self._client() as client:
