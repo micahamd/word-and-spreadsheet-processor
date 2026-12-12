@@ -1843,6 +1843,21 @@ class WordRibbon(QWidget):
 
     def _build_sheet_data_formulas_tab(self) -> None:
         page, lay = self._wrap_tab_page(self.sheet_tabs)
+        tools = _RibbonGroup("Analysis", page, horizontal=True)
+        chart = self._make_large_btn("Chart", "chart", "Chart a range with a header row and labels in the first column")
+        chart.clicked.connect(lambda: self.actionTriggered.emit("sheet_chart", None))
+        menu = QMenu(chart)
+        menu.addAction("New from selection", lambda: self.actionTriggered.emit("sheet_chart", None))
+        menu.addAction("Worksheet charts...", lambda: self.actionTriggered.emit("sheet_charts", None))
+        chart.setMenu(menu)
+        chart.setPopupMode(QToolButton.MenuButtonPopup)
+        tools.body_layout.addWidget(chart)
+        validate = self._make_compact_btn("Validate", "validate", "Set numeric entry limits for selected cells")
+        validate.clicked.connect(lambda: self.actionTriggered.emit("sheet_validate", None))
+        highlight = self._make_compact_btn("Highlight", "threshold", "Highlight values above a threshold")
+        highlight.clicked.connect(lambda: self.actionTriggered.emit("sheet_highlight", None))
+        tools.body_layout.addLayout(self._make_two_row_stack(validate, highlight))
+        lay.addWidget(tools)
 
         # Group 1: Formulas
         grp_form = _RibbonGroup("Formulas", page, horizontal=True)
@@ -2121,7 +2136,10 @@ class WordRibbon(QWidget):
             self._export_menu.addAction(
                 "Export HTML...", lambda: self.actionTriggered.emit("export_html", None)
             )
-            self._qa_export_btn.setToolTip("Save As DOCX/MD or Export PDF/HTML")
+            self._export_menu.addAction(
+                "Publish Book or Reading Page...", lambda: self.actionTriggered.emit("publish_book", None)
+            )
+            self._qa_export_btn.setToolTip("Save or publish DOCX, Markdown, PDF, HTML or EPUB")
 
     def set_mode(self, mode: str) -> None:
         """Switch ribbon between 'word' and 'spreadsheet' contextual tab sets."""

@@ -246,6 +246,9 @@ def _read_openpyxl_worksheet(sheet: Any, st_mod: Any) -> Tuple[Any, Dict[str, An
             meta['frozen_row'], meta['frozen_col'] = pos
             meta['freeze_top_row'] = pos[0] >= 1
 
+    from core.sheet_tools import read_rules, read_charts
+    read_rules(sheet, engine.cell_styles)
+    read_charts(sheet, meta)
     return engine, meta
 
 
@@ -337,6 +340,13 @@ def _write_openpyxl_worksheet(
         except (TypeError, ValueError):
             pass
 
+    from core.sheet_tools import write_rules, add_chart
+    from copy import deepcopy
+    write_rules(ws, engine.cell_styles)
+    for index, spec in enumerate(meta.get("charts", [])):
+        add_chart(ws, spec, index)
+    for chart in meta.get("other_charts", []):
+        ws.add_chart(deepcopy(chart))
     freeze_panes = meta.get('freeze_panes')
     if freeze_panes:
         ws.freeze_panes = str(freeze_panes)
@@ -358,6 +368,7 @@ def _serialize_sheet_dict(
     meta = eff_meta or {}
     return {
         'type': 'spreadsheet',
+        'charts': meta.get('charts', []),
         'sheet_name': str(name or meta.get('sheet_name') or 'Sheet1'),
         'cells': {f'{r},{c}': val for (r, c), val in engine.raw_cells.items()},
         'col_widths': meta.get('col_widths') or {},
@@ -397,6 +408,7 @@ def _deserialize_sheet_dict(
     elif meta['frozen_row'] > 0 or meta['frozen_col'] > 0:
         meta['freeze_panes'] = st_mod.cell_to_ref(meta['frozen_row'], meta['frozen_col'])
     meta['default_wrap'] = bool(data.get('default_wrap', False))
+    meta['charts'] = data.get('charts', [])
     return sheet_name, engine, meta
 
 

@@ -1205,7 +1205,33 @@ def _draw_shapes(p: QPainter, fg: QColor, acc: QColor, _m: QColor, _ok: QColor, 
     p.drawEllipse(QRectF(12.2, 9.8, 8.5, 8.5))
 
 
+def _draw_chart(p, fg, acc, *_):
+    p.setPen(_pen(fg))
+    p.drawPolyline(QPolygonF([QPointF(3, 3), QPointF(3, 21), QPointF(21, 21)]))
+    p.setPen(_pen(acc, 2.5))
+    for x, y in [(8, 13), (13, 5), (18, 9)]:
+        p.drawLine(x, y, x, 17)
+
+
+def _draw_validate(p, fg, acc, *_):
+    p.setPen(_pen(fg))
+    p.drawRoundedRect(QRectF(3, 3, 18, 18), 4, 4)
+    p.setPen(_pen(acc, 2.2))
+    p.drawPolyline(QPolygonF([QPointF(7, 12), QPointF(11, 16), QPointF(17, 8)]))
+
+
+def _draw_threshold(p, fg, acc, *_):
+    p.setPen(_pen(fg))
+    p.drawRoundedRect(QRectF(3, 3, 18, 18), 2, 2)
+    p.drawLine(3, 9, 21, 9)
+    p.drawLine(3, 15, 21, 15)
+    p.fillRect(QRectF(5, 11, 14, 2), acc)
+
+
 _DRAWERS: Dict[str, _DrawerFn] = {
+    "chart": _draw_chart,
+    "validate": _draw_validate,
+    "threshold": _draw_threshold,
     "new_doc": _draw_new_doc,
     "new_sheet": _draw_new_sheet,
     "open_folder": _draw_open_folder,

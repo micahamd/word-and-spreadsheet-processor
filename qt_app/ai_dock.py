@@ -68,6 +68,8 @@ from ai_chat import (  # noqa: E402
     ChatMessage,
     CliClient,
     DeepSeekClient,
+    CodexClient,
+    ResponsesClient,
     GeminiClient,
     ImageProcessor,
     LLMClient,
@@ -91,6 +93,8 @@ _PROVIDER_LABELS: List[Tuple[str, str]] = [
     ("agy", "Google Antigravity CLI (agy)"),
     ("anthropic", "Anthropic Claude"),
     ("gemini", "Google Gemini"),
+    ("openai", "OpenAI Responses API"),
+    ("codex", "Codex CLI"),
     ("deepseek", "DeepSeek"),
     ("ollama", "Ollama (Local)"),
     ("cli", "Custom Interactive CLI"),
@@ -108,6 +112,8 @@ def _provider_models(settings: AISettings, provider: str) -> List[str]:
         "anthropic": ("cached_anthropic_models", AISettings.ANTHROPIC_MODELS),
         "gemini": ("cached_gemini_models", AISettings.GEMINI_MODELS),
         "deepseek": ("cached_deepseek_models", AISettings.DEEPSEEK_MODELS),
+        "openai": ("cached_openai_models", AISettings.OPENAI_MODELS),
+        "codex": ("cached_codex_models", AISettings.CODEX_MODELS),
         "ollama": ("cached_ollama_models", AISettings.OLLAMA_MODELS),
     }
     entry = key_map.get(provider)
@@ -386,7 +392,23 @@ class AISettingsQtDialog(QDialog):
         cli_form.addRow("CLI Command:", self.cli_cmd_edit)
         self.cred_stack.addWidget(cli_w)
 
+        oa_w = QWidget()
+        oa_form = QFormLayout(oa_w)
+        self.openai_key_edit, row = self._make_secret_row("Or set OPENAI_API_KEY")
+        oa_form.addRow("OpenAI API key:", row)
+        oa_form.addRow(QLabel("API billing applies. Output is capped at 16,384 tokens."))
+        self.cred_stack.addWidget(oa_w)
+        codex_help = QLabel(
+            "Uses the signed-in Codex CLI on PATH. Run codex login first. "
+            "Each request runs in a temporary folder in read-only mode. "
+            "Included content goes to Codex. The final answer appears when ready."
+        )
+        codex_help.setWordWrap(True)
+        self.cred_stack.addWidget(codex_help)
+
         self._provider_stack_index = {
+            "openai": 6,
+            "codex": 7,
             "agy": 0,
             "antigravity": 0,
             "anthropic": 1,
@@ -584,6 +606,7 @@ class AISettingsQtDialog(QDialog):
         self.anthropic_key_edit.setText(s.api_key or "")
         self.gemini_key_edit.setText(s.gemini_api_key or "")
         self.deepseek_key_edit.setText(s.deepseek_api_key or "")
+        self.openai_key_edit.setText(s.get("openai_api_key", ""))
         self.ollama_url_edit.setText(s.ollama_url or "http://localhost:11434")
         self.agy_path_edit.setText(s.agy_path or "")
         effort_idx = self.agy_effort_combo.findText(s.agy_effort or "low")
@@ -857,6 +880,10 @@ class AISettingsQtDialog(QDialog):
             return AnthropicClient(self.anthropic_key_edit.text().strip())
         if prov == "gemini":
             return GeminiClient(self.gemini_key_edit.text().strip())
+        if prov == "openai":
+            return ResponsesClient(self.openai_key_edit.text().strip())
+        if prov == "codex":
+            return CodexClient()
         if prov == "deepseek":
             return DeepSeekClient(self.deepseek_key_edit.text().strip())
         if prov == "ollama":
@@ -910,6 +937,7 @@ class AISettingsQtDialog(QDialog):
         s.api_key = self.anthropic_key_edit.text().strip()
         s.gemini_api_key = self.gemini_key_edit.text().strip()
         s.deepseek_api_key = self.deepseek_key_edit.text().strip()
+        s.set("openai_api_key", self.openai_key_edit.text().strip())
         s.ollama_url = self.ollama_url_edit.text().strip() or "http://localhost:11434"
         s.agy_path = self.agy_path_edit.text().strip()
         s.agy_effort = self.agy_effort_combo.currentText() or "low"
@@ -1545,6 +1573,7 @@ class AIChatDock(QDockWidget):
     insertAtCursorRequested = Signal(str)
     applySheetPatchRequested = Signal(str)
     applyCommentActionsRequested = Signal(str)
+    contextHint = Signal(str)
     busyStateChanged = Signal(bool, str)
 
     def __init__(
@@ -1605,6 +1634,14 @@ class AIChatDock(QDockWidget):
     # ------------------------------------------------------------------ Setup
 
     def _init_llm_client(self) -> None:
+        if getattr(self, "_context_provider_name", None) != self.settings.provider:
+            self._context_provider_name = self.settings.provider
+            if self.settings.provider in ("openai", "codex") and hasattr(self, "include_doc_cb"):
+                self.include_doc_cb.setChecked(False)
+                self.include_comments_cb.setChecked(False)
+                self.include_history_cb.setChecked(False)
+                self._extra_tabs_by_chat.clear()
+                self.clear_included_other_tabs()
         new_client = get_llm_client(self.settings)
         if (
             isinstance(self.llm_client, CliClient)
@@ -1636,7 +1673,7 @@ class AIChatDock(QDockWidget):
         self.provider_combo.setFixedWidth(96)
         self.provider_combo.setToolTip("Select AI provider backend")
         for key, label in _PROVIDER_LABELS:
-            short = key.upper() if key in ("agy", "cli") else key.capitalize()
+            short = {"agy": "AGY", "cli": "CLI", "openai": "OpenAI", "deepseek": "DeepSeek"}.get(key, key.capitalize())
             self.provider_combo.addItem(short, userData=key)
             self.provider_combo.setItemData(self.provider_combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
         self.provider_combo.currentIndexChanged.connect(self._on_header_provider_changed)
@@ -1700,19 +1737,20 @@ class AIChatDock(QDockWidget):
         ctx_widget = QWidget(container)
         ctx_row = _FlowLayout(ctx_widget, margin=0, h_spacing=8, v_spacing=2)
         self.include_doc_cb = QCheckBox("Include Document", ctx_widget)
-        self.include_doc_cb.setChecked(True)
+        self.include_doc_cb.setChecked(self.settings.provider not in ("openai", "codex"))
         self.include_doc_cb.setToolTip("Include active document/spreadsheet content in AI prompts")
         self.include_doc_cb.toggled.connect(self._on_include_doc_toggled)
         ctx_row.addWidget(self.include_doc_cb)
 
         self.include_comments_cb = QCheckBox("Include Comments", ctx_widget)
-        self.include_comments_cb.setChecked(True)
+        self.include_comments_cb.setChecked(self.settings.provider not in ("openai", "codex"))
+        self.include_comments_cb.setEnabled(self.include_doc_cb.isChecked())
         self.include_comments_cb.setToolTip("Include document comments, reply threads, and inline comment anchors in AI prompts")
         self.include_comments_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
         ctx_row.addWidget(self.include_comments_cb)
 
         self.include_history_cb = QCheckBox("Include Chat History", ctx_widget)
-        self.include_history_cb.setChecked(True)
+        self.include_history_cb.setChecked(self.settings.provider not in ("openai", "codex"))
         self.include_history_cb.setToolTip("Include prior messages in this chat branch as conversation history")
         self.include_history_cb.toggled.connect(lambda: self._schedule_context_refresh(10))
         ctx_row.addWidget(self.include_history_cb)
@@ -2259,6 +2297,8 @@ class AIChatDock(QDockWidget):
             cursor = self.input_edit.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
             self.input_edit.setTextCursor(cursor)
+        if not self.include_doc_cb.isChecked():
+            self.contextHint.emit("Enable Include Sheet to send cell contents with the reference.")
         self._schedule_context_refresh(10)
 
     def _on_insert_sheet_ref_clicked(self) -> None:

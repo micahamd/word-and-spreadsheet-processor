@@ -63,6 +63,7 @@ from core.spreadsheet_io import (  # noqa: E402
     save_workbook_to_spreadsheet,
 )
 from core.safe_save import save_atomic
+from core.sheet_tools import invalid_entry
 from spreadsheet_tab import (  # noqa: E402
     rename_sheet_refs,
     FormulaEngine,
@@ -117,6 +118,7 @@ class FormulaTableModel(QAbstractTableModel):
     """QAbstractTableModel backed by ``FormulaEngine`` with Undo/Redo support."""
 
     sheetModified = Signal()
+    validationFailed = Signal(str)
 
     MAX_UNDO = 100
 
@@ -129,6 +131,7 @@ class FormulaTableModel(QAbstractTableModel):
     ):
         super().__init__(parent)
         self.engine: FormulaEngine = engine if engine is not None else FormulaEngine()
+        self.charts = []
         self._rows: int = max(1, int(rows))
         self._cols: int = max(1, int(cols))
         self._undo_stack: List[Dict[str, Any]] = []
@@ -264,6 +267,9 @@ class FormulaTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             raw = self.engine.get_raw(r, c)
+            if style and "number_range" in style:
+                low, high = style["number_range"]
+                return f"Allowed numbers: {low:g} to {high:g}, or blank"
             if isinstance(raw, str) and raw.startswith("="):
                 val = self.engine.get_value(r, c)
                 return f"{cell_to_ref(r, c)}: {raw} → {format_cell_display(val, style)}"
@@ -290,6 +296,10 @@ class FormulaTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.BackgroundRole:
             if not style:
                 return None
+            if "highlight_above" in style:
+                number = self.engine.get_value(r, c)
+                if type(number) in (int, float) and number > style["highlight_above"]:
+                    return self._get_brush("#815115" if self._is_dark else "#ffe4a3")
             bg_hex = _normalize_hex_color(style.get("bg"))
             if bg_hex:
                 return self._get_brush(bg_hex)
@@ -332,6 +342,10 @@ class FormulaTableModel(QAbstractTableModel):
         if new_raw == old_raw:
             return False
 
+        error = invalid_entry(self.engine, {(r, c): new_raw})
+        if error:
+            self.validationFailed.emit(error)
+            return False
         dirty = self.engine.set_cells_incremental({(r, c): new_raw})
         self._invalidate_cache_coords(dirty)
         self._push_undo_entry(
@@ -345,6 +359,7 @@ class FormulaTableModel(QAbstractTableModel):
 
     def _snapshot(self) -> Dict[str, Any]:
         return {
+            "charts": copy.deepcopy(self.charts),
             "raw": dict(self.engine.raw_cells),
             "styles": {k: dict(v) for k, v in self.engine.cell_styles.items()},
             "rows": self._rows,
@@ -355,6 +370,7 @@ class FormulaTableModel(QAbstractTableModel):
         dim_changed = snap["rows"] != self._rows or snap["cols"] != self._cols
         if dim_changed:
             self.beginResetModel()
+        self.charts[:] = copy.deepcopy(snap.get("charts", []))
         self.engine.raw_cells = dict(snap["raw"])
         self.engine.cell_styles = {k: dict(v) for k, v in snap["styles"].items()}
         self._rows = snap["rows"]
@@ -496,6 +512,10 @@ class FormulaTableModel(QAbstractTableModel):
         if not actual_updates:
             return 0
 
+        error = invalid_entry(self.engine, actual_updates)
+        if error:
+            self.validationFailed.emit(error)
+            return 0
         max_r = max(r for r, _ in actual_updates)
         max_c = max(c for _, c in actual_updates)
         dim_changed = (max_r + 1 > self._rows) or (max_c + 1 > self._cols)
@@ -618,8 +638,14 @@ class FormulaTableModel(QAbstractTableModel):
                 continue
             old_st = self.engine.cell_styles.get((r, c))
             if old_st:
-                style_deltas[(r, c)] = (dict(old_st), {})
-                self.engine.cell_styles.pop((r, c), None)
+                retained = {k: v for k, v in old_st.items() if k == "number_range"}
+                if retained == old_st:
+                    continue
+                style_deltas[(r, c)] = (dict(old_st), retained)
+                if retained:
+                    self.engine.cell_styles[(r, c)] = retained
+                else:
+                    self.engine.cell_styles.pop((r, c), None)
 
         if not style_deltas:
             return
@@ -679,6 +705,17 @@ class FormulaTableModel(QAbstractTableModel):
             if nc is not None:
                 new_styles[nc] = dict(st)
 
+        adjusted = []
+        for chart in self.charts:
+            first, last = chart["bounds"]
+            start, end = _map_coord(first), _map_coord(last)
+            if end is None and start:
+                # A deletion intersecting the trailing edge shortens the data range.
+                end = (boundary - 1, last[1]) if axis == "row" else (last[0], boundary - 1)
+            if not start or not end or end[0] - start[0] < 2 or end[1] <= start[1]:
+                continue
+            adjusted.append({**chart, "bounds": [start, end]})
+        self.charts[:] = adjusted
         self.beginResetModel()
         self.engine.raw_cells = new_cells
         self.engine.cell_styles = new_styles
@@ -1308,7 +1345,9 @@ class QtSpreadsheetTab(QWidget):
         self._sel_timer.timeout.connect(self._flush_selection_info)
 
         self.model = FormulaTableModel(rows=200, cols=26, parent=self)
+        self.model.charts = self.meta.setdefault("charts", [])
         self.model.sheetModified.connect(self._on_model_modified)
+        self.model.validationFailed.connect(self._validation_failed)
         self.model.dataChanged.connect(self._on_model_data_changed)
 
         self._xsheet_eval_stack: Set[Tuple[int, int, int]] = set()
@@ -1750,6 +1789,17 @@ class QtSpreadsheetTab(QWidget):
         cnt = len(self._sheets)
         self._sheet_count_label.setText(f"{cnt} sheet" if cnt == 1 else f"{cnt} sheets")
 
+    def change_chart(self, index, spec):
+        before = self.model._snapshot()
+        if spec is None:
+            self.model.charts.pop(index)
+        elif index is None:
+            self.model.charts.append(spec)
+        else:
+            self.model.charts[index].update(spec)
+        self.model._push_undo(before)
+        self.model.sheetModified.emit()
+
     def _snapshot_current_sheet_state(self) -> None:
         """Persist active model dimensions, cursor, and header sizes into ``_sheets``."""
         if not (0 <= self._active_sheet_idx < len(self._sheets)):
@@ -1872,6 +1922,7 @@ class QtSpreadsheetTab(QWidget):
             self._xsheet_eval_stack.clear()
             target.engine.invalidate_cross_sheet_formulas()
 
+        self.model.charts = self.meta.setdefault("charts", [])
         self.model.swap_worksheet(
             target.engine,
             target.rows,
@@ -2038,6 +2089,7 @@ class QtSpreadsheetTab(QWidget):
             self._xsheet_eval_stack.clear()
             active_ws.engine.invalidate_cross_sheet_formulas()
 
+        self.model.charts = self.meta.setdefault("charts", [])
         self.model.swap_worksheet(
             active_ws.engine,
             active_ws.rows,
@@ -2373,6 +2425,10 @@ class QtSpreadsheetTab(QWidget):
                 info = f"{ref} ({area} cells)"
         self.selectionInfoChanged.emit(info)
         self.selectionStateChanged.emit(self._build_selection_state(sel_info))
+
+    def _validation_failed(self, error):
+        self._sync_formula_bar_from_current()
+        QMessageBox.warning(self, "Data validation", error)
 
     def _commit_formula_bar(self) -> None:
         cur = self.table_view.currentIndex()
@@ -2956,6 +3012,7 @@ class QtSpreadsheetTab(QWidget):
             target.engine.invalidate_cross_sheet_formulas()
 
         self._rebuild_sheet_tab_bar()
+        self.model.charts = self.meta.setdefault("charts", [])
         self.model.swap_worksheet(
             target.engine,
             target.rows,
@@ -2983,7 +3040,11 @@ class QtSpreadsheetTab(QWidget):
         return True
 
     def is_partial_export(self, filepath: str) -> bool:
-        return self.sheet_count() > 1 and filepath.lower().endswith((".csv", ".tsv"))
+        if not filepath.lower().endswith((".csv", ".tsv")):
+            return False
+        return (self.sheet_count() > 1 or bool(self.model.charts or self.meta.get("other_charts"))
+                or any("number_range" in st or "highlight_above" in st
+                       for st in self.engine.cell_styles.values()))
 
     def export_active_sheet(self, filepath: str) -> bool:
         """Export delimited data without changing workbook identity or saved state."""
@@ -3020,6 +3081,7 @@ class QtSpreadsheetTab(QWidget):
         self._active_sheet_idx = 0
         self._relink_all_sheets()
         self._rebuild_sheet_tab_bar()
+        self.model.charts = self.meta.setdefault("charts", [])
         self.model.swap_worksheet(
             fresh_engine,
             rows,
@@ -3230,6 +3292,10 @@ class QtSpreadsheetTab(QWidget):
         if not per_sheet_updates:
             return 0, "No valid cell coordinates selected."
 
+        for idx, updates in per_sheet_updates.items():
+            error = invalid_entry(self._sheets[idx].engine, updates)
+            if error:
+                return 0, f"{self._sheets[idx].name} — {error}"
         total_applied = 0
         other_touched = False
         for target_idx, updates in per_sheet_updates.items():

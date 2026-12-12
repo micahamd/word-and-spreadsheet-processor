@@ -2,7 +2,7 @@
 AI Chat Module for MarkItDown Notepad
 
 Provides AI chatbot functionality with support for multiple LLM providers.
-Currently implements Anthropic Claude, Google Gemini, DeepSeek, and Ollama.
+Includes OpenAI Responses, Codex CLI, Anthropic Claude, Gemini, DeepSeek, Ollama and CLI providers.
 """
 
 import inspect
@@ -14,6 +14,7 @@ import base64
 import hashlib
 import sys
 import shutil
+import tempfile
 import subprocess
 import threading
 import queue
@@ -88,7 +89,7 @@ except ImportError:
     OLLAMA_AVAILABLE = False
     print("Warning: ollama not installed. Install with: pip install ollama")
 
-# Try to import OpenAI (for DeepSeek)
+# OpenAI Responses and DeepSeek share the optional OpenAI SDK.
 try:
     from openai import OpenAI
     OPENAI_AVAILABLE = True
@@ -148,7 +149,7 @@ def select_best_font(preferred_fonts, fallback="TkDefaultFont"):
 # =============================================================================
 
 _SHELL_META_RE = re.compile(r'[&|;<>`$\r\n]')
-_SECRET_KEYS = ('api_key', 'gemini_api_key', 'deepseek_api_key')
+_SECRET_KEYS = ('api_key', 'gemini_api_key', 'deepseek_api_key', 'openai_api_key')
 _DPAPI_PREFIX = 'dpapi:'
 
 
@@ -486,6 +487,9 @@ class AISettings:
         "phi3",
     ]
     
+    OPENAI_MODELS = ["gpt-6.3-astra", "gpt-4.1-mini"]
+    CODEX_MODELS = ["CLI default"]
+
     # Default DeepSeek models
     DEEPSEEK_MODELS = [
         "deepseek-chat",
@@ -548,6 +552,7 @@ class AISettings:
         'provider': 'agy',
         'api_key': '',
         'gemini_api_key': '',  # Separate API key for Gemini
+        'openai_api_key': '',
         'deepseek_api_key': '',  # Separate API key for DeepSeek
         'ollama_url': 'http://localhost:11434',  # Ollama server URL
         'agy_path': '',  # Custom path to agy CLI executable
@@ -817,6 +822,10 @@ class AISettings:
 
     def is_configured(self) -> bool:
         """Check if API key or CLI backend is configured for current provider"""
+        if self.provider == 'openai':
+            return bool(self.get('openai_api_key') or os.getenv('OPENAI_API_KEY'))
+        if self.provider == 'codex':
+            return bool(shutil.which('codex'))
         if self.provider in ('agy', 'antigravity'):
             cmd = self.agy_path or find_antigravity_cli_command()
             return bool(cmd)
@@ -832,6 +841,10 @@ class AISettings:
     
     def get_available_models(self) -> List[str]:
         """Get available models for current provider"""
+        if self.provider == "openai":
+            return self.get("cached_openai_models") or self.OPENAI_MODELS.copy()
+        if self.provider == "codex":
+            return self.CODEX_MODELS.copy()
         if self.provider in ('agy', 'antigravity'):
             cached = self.settings.get('cached_agy_models', [])
             return cached if cached else self.AGY_MODELS.copy()
@@ -847,6 +860,10 @@ class AISettings:
     
     def get_current_api_key(self) -> str:
         """Get API key for current provider"""
+        if self.provider == "openai":
+            return self.get("openai_api_key") or os.getenv("OPENAI_API_KEY", "")
+        if self.provider == "codex":
+            return ""
         if self.provider == 'gemini':
             return self.gemini_api_key
         elif self.provider == 'deepseek':
@@ -4110,10 +4127,145 @@ class CliClient(LLMClient):
 # LLM Client Factory
 # =============================================================================
 
+class _AssistantClient(LLMClient):
+    def send_message(self, messages, system_prompt="", max_tokens=4096, temperature=0.7, on_chunk=None):
+        history = [{"role": m.role, "content": m.content} for m in messages]
+        chunks = []
+        for chunk in self.send_message_stream(history, system_prompt=system_prompt, max_tokens=max_tokens,
+                                              images=messages[-1].images if messages else None):
+            chunks.append(chunk)
+            if on_chunk:
+                on_chunk(chunk)
+        return "".join(chunks)
+
+
+class ResponsesClient(_AssistantClient):
+    """Stream suggestions into the existing review UI, without server-side conversation state."""
+
+    def __init__(self, api_key=""):
+        self.api_key = api_key or os.getenv("OPENAI_API_KEY")
+
+    def _client(self):
+        if not OPENAI_AVAILABLE:
+            raise RuntimeError("Install openai>=1.68 to use the OpenAI provider.")
+        if not self.api_key:
+            raise ValueError("Configure an OpenAI API key in AI Settings.")
+        return OpenAI(api_key=self.api_key, timeout=60, max_retries=1)
+
+    def get_available_models(self):
+        with self._client() as client:
+            return sorted(m.id for m in client.models.list() if m.id.startswith(("gpt-", "o3", "o4")))
+
+    def test_connection(self):
+        try:
+            with self._client() as client:
+                client.models.list()
+            return True, "OpenAI API connected."
+        except Exception:
+            return False, "Check the OpenAI SDK, API key and network connection."
+
+    def send_message_stream(self, messages, system_prompt="", model=None, max_tokens=4096,
+                            images=None, cancel_event=None, **kwargs):
+        if cancel_event and cancel_event.is_set():
+            return
+        history = [dict(m) for m in messages]
+        if images:
+            parts = [{"type": "input_text", "text": history[-1]["content"]}]
+            parts.extend({"type": "input_image", "image_url": "data:image/jpeg;base64," + image}
+                         for image in images)
+            history[-1]["content"] = parts
+        with self._client() as client:
+            try:
+                stream = client.responses.create(
+                    model=model or AISettings.OPENAI_MODELS[0], instructions=system_prompt,
+                    input=history, store=False, stream=True,
+                    max_output_tokens=min(16384, max(16, int(max_tokens))),
+                )
+                with stream:
+                    for event in stream:
+                        if cancel_event and cancel_event.is_set():
+                            return
+                        if event.type in ("response.output_text.delta", "response.refusal.delta"):
+                            yield event.delta
+                        elif event.type in ("error", "response.failed", "response.incomplete"):
+                            raise RuntimeError("OpenAI did not complete this response. Check the output limit or retry.")
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    raise
+                status = getattr(exc, "status_code", None)
+                raise RuntimeError(f"OpenAI request failed ({status or 'connection'}). Check model access and settings.") from None
+
+
+class CodexClient(_AssistantClient):
+    """Run each request in a fresh directory. Only the final response enters the chat."""
+
+    def get_available_models(self):
+        return AISettings.CODEX_MODELS.copy()
+
+    def test_connection(self):
+        cmd = shutil.which("codex")
+        if not cmd:
+            return False, "Install the Codex CLI and add it to PATH."
+        try:
+            result = subprocess.run([cmd, "login", "status"], capture_output=True, timeout=8,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.returncode == 0:
+                return True, "Codex CLI signed in."
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return False, "Check your Codex installation and run codex login."
+
+    def send_message_stream(self, messages, system_prompt="", model=None, images=None, cancel_event=None, **kwargs):
+        cmd = shutil.which("codex")
+        if not cmd:
+            raise RuntimeError("Install the Codex CLI and sign in with codex login.")
+        if cancel_event and cancel_event.is_set():
+            return
+        prompt = ("You are the writing and spreadsheet assistant. Reply only with suggestions. "
+                  "Use only the supplied conversation. Do not run tools or access files.\n"
+                  + system_prompt + "\nConversation in JSON:\n" + json.dumps(messages, ensure_ascii=False))
+        with tempfile.TemporaryDirectory(prefix="note-codex-") as folder:
+            args = [cmd, "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+                    "--sandbox", "read-only", "--color", "never"]
+            if model and model != "CLI default":
+                args.extend(["--model", model])
+            for i, image in enumerate(images or []):
+                path = Path(folder) / f"image-{i}.jpg"
+                path.write_bytes(base64.b64decode(image, validate=True))
+                args.extend(["--image", str(path)])
+            with subprocess.Popen([*args, "-"], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+                data = prompt.encode("utf-8")
+                deadline = time.monotonic() + 300
+                try:
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            return
+                        if time.monotonic() > deadline:
+                            raise RuntimeError("Codex timed out after five minutes.")
+                        try:
+                            output, _ = process.communicate(data, timeout=0.2)
+                            break
+                        except subprocess.TimeoutExpired:
+                            data = None
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+                if process.returncode or not output.strip():
+                    raise RuntimeError("Codex returned no answer. Check CLI version, login status and model access.")
+                yield output.decode("utf-8", errors="replace").strip()
+
+
 def get_llm_client(settings: AISettings) -> Optional[LLMClient]:
     """Factory function to get appropriate LLM client based on settings"""
     provider = settings.provider
-    
+
+    if provider == "openai":
+        return ResponsesClient(settings.get_current_api_key())
+    if provider == "codex":
+        return CodexClient()
     if provider in ('agy', 'antigravity'):
         cli_cmd = settings.agy_path or find_antigravity_cli_command()
         model = settings.agy_model or AISettings.AGY_MODELS[0]

@@ -61,6 +61,7 @@ from core.ai_suggestions import (
 from core.docx_ast import DEFAULT_PAGE_SETUP, prosemirror_to_docx
 from core.markdown_ast import import_any_document_to_prosemirror, prosemirror_to_markdown
 from core.safe_save import save_atomic
+from core.publishing import publish
 from core.spellcheck import get_spell_checker
 from qt_app.ai_dock import AIChatDock, AISettingsQtDialog
 from qt_app.command_palette import CommandEntry, CommandPaletteDialog
@@ -69,6 +70,7 @@ from qt_app.diff_preview_dialog import AIDiffPreviewDialog
 from qt_app.editor_view import EditorSchemeHandler, WordDocumentTab, register_app_scheme
 from qt_app.navigator_dock import NavigatorDock
 from qt_app.ribbon import WordRibbon
+from qt_app.sheet_tools import edit_rule, show_chart, saved_charts
 from qt_app.spreadsheet_view import QtSpreadsheetTab
 from qt_app.theme import (
     THEME_PALETTES,
@@ -608,6 +610,7 @@ class NoteProcessorWindow(QMainWindow):
         act_html = QAction("Export &HTML...", self)
         act_html.triggered.connect(self.export_html)
         file_menu.addAction(act_html)
+        file_menu.addAction("Publish &Book or Reading Page...", self.publish_book)
 
         file_menu.addSeparator()
 
@@ -993,6 +996,7 @@ class NoteProcessorWindow(QMainWindow):
         self.ai_dock.insertAtCursorRequested.connect(self._on_ai_insert_at_cursor)
         self.ai_dock.applyCommentActionsRequested.connect(self._on_ai_apply_comment_actions)
         self.ai_dock.applySheetPatchRequested.connect(self._on_ai_apply_sheet_patch)
+        self.ai_dock.contextHint.connect(lambda msg: self.statusBar().showMessage(msg, 8000))
         self.ai_dock.busyStateChanged.connect(
             lambda active, msg: self.set_process_activity("ai", bool(active), str(msg or ""))
         )
@@ -1609,8 +1613,8 @@ class NoteProcessorWindow(QMainWindow):
         if tab.is_partial_export(out_path):
             if QMessageBox.question(
                 self, "Export active worksheet?",
-                f"Only {tab.active_sheet_name()} will be exported. Save the workbook separately "
-                "to keep all worksheets. Continue?",
+                f"Only values and formulas from {tab.active_sheet_name()} will be exported. "
+                "Save the workbook separately to keep charts, rules and other sheets. Continue?",
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
             ) != QMessageBox.Yes:
                 return False
@@ -1675,6 +1679,48 @@ class NoteProcessorWindow(QMainWindow):
         self._exporting_tabs.add(doc_id)
         self.set_process_activity("export", True, "Exporting PDF...")
         doc.export_pdf(out_path, callback=_on_pdf_done)
+
+    def publish_book(self) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            QMessageBox.information(self, "Publish", "Select a document to publish.")
+            return
+        if doc.source_editor.document().isModified():
+            QMessageBox.warning(self, "Publish", "Apply or discard the Markdown edits before publishing.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Publish a reading copy")
+        form = QFormLayout(dialog)
+        title = QLineEdit(os.path.splitext(doc.tab_title)[0])
+        author = QLineEdit()
+        language = QLineEdit("en")
+        output = QComboBox()
+        output.addItems(["EPUB 3", "Standalone HTML"])
+        for label, field in (("Title", title), ("Author", author), ("Language", language), ("Format", output)):
+            form.addRow(label, field)
+        form.addRow(QLabel("Headings form the contents page. Comments and deleted text are omitted."))
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if not dialog.exec():
+            return
+        epub = output.currentIndex() == 0
+        ext = ".epub" if epub else ".html"
+        base = doc.file_path or os.path.join(self._default_dialog_dir(), doc.tab_title)
+        path, _ = QFileDialog.getSaveFileName(self, "Publish", os.path.splitext(base)[0] + ext,
+                                              f"{output.currentText()} (*{ext})")
+        if not path:
+            return
+        if not path.lower().endswith(ext):
+            path += ext
+        try:
+            payload = doc.get_payload_sync(strict=True)
+            save_atomic(path, lambda staged: publish(payload, staged, title.text(), author.text(),
+                                                     language.text().strip(), epub=epub), set())
+            self.statusBar().showMessage(f"Published {os.path.basename(path)}", 5000)
+        except Exception as exc:
+            QMessageBox.critical(self, "Publication failed", str(exc))
 
     def export_html(self) -> None:
         """Export the active Word document to standalone HTML."""
@@ -2057,6 +2103,9 @@ class NoteProcessorWindow(QMainWindow):
         if action == "export_pdf":
             self.export_pdf()
             return
+        if action == "publish_book":
+            self.publish_book()
+            return
         if action == "export_html":
             self.export_html()
             return
@@ -2334,6 +2383,10 @@ class NoteProcessorWindow(QMainWindow):
         payload: Any,
     ) -> bool:
         simple_dispatch = {
+            "sheet_chart": lambda: show_chart(sheet),
+            "sheet_charts": lambda: saved_charts(sheet),
+            "sheet_validate": lambda: edit_rule(sheet, "number_range"),
+            "sheet_highlight": lambda: edit_rule(sheet, "highlight_above"),
             "sheet_cut": sheet._cut_selection,
             "sheet_copy": sheet._copy_selection,
             "sheet_paste": sheet._paste_clipboard,
@@ -2528,6 +2581,7 @@ class NoteProcessorWindow(QMainWindow):
             CommandEntry("file.save", "Save", "File", "Ctrl+S", self.save_file, "save document"),
             CommandEntry("file.save_docx", "Save As Word (.docx)...", "File", "Ctrl+Shift+S", lambda: self.save_file_as(".docx"), "export word"),
             CommandEntry("file.save_md", "Save As Markdown (.md)...", "File", "", lambda: self.save_file_as(".md"), "export markdown"),
+            CommandEntry("file.publish", "Publish Book or Reading Page", "File", "", self.publish_book, "epub html contents"),
             CommandEntry("file.export_pdf", "Export PDF...", "File", "", self.export_pdf, "print pdf"),
             # Edit
             CommandEntry("edit.undo", "Undo", "Edit", "Ctrl+Z", lambda: self._handle_command("undo", None), "revert"),
@@ -2709,6 +2763,10 @@ class NoteProcessorWindow(QMainWindow):
                     CommandEntry("sheet.autofit", "Auto-Fit Columns", "Spreadsheet", "", lambda s=active_sheet: s.auto_fit_columns(), "width resize"),
                     CommandEntry("sheet.freeze", "Toggle Freeze Top Row", "Spreadsheet", "", lambda s=active_sheet: s.toggle_freeze_top_row(), "freeze header"),
                     CommandEntry("sheet.add_sheet", "Add Worksheet", "Spreadsheet", "", lambda s=active_sheet: s.add_sheet(), "new tab sheet worksheet"),
+                    CommandEntry("sheet.charts", "Worksheet Charts", "Data", "", lambda: saved_charts(active_sheet), "edit plot graph"),
+                    CommandEntry("sheet.chart", "Chart from Selection", "Data", "", lambda: show_chart(active_sheet), "plot graph bar line"),
+                    CommandEntry("sheet.validate", "Data Validation", "Data", "", lambda: edit_rule(active_sheet, "number_range"), "number limits"),
+                    CommandEntry("sheet.highlight", "Conditional Formatting", "Data", "", lambda: edit_rule(active_sheet, "highlight_above"), "highlight threshold"),
                     CommandEntry("sheet.ai_refer", "Refer Selection in AI Chat", "AI", "", lambda s=active_sheet: self._handle_sheet_ai_refer(s, s.get_ai_selection_reference_text("refer"), "refer"), "cell column row reference"),
                     CommandEntry("sheet.ai_populate", "Ask AI to Populate Selection...", "AI", "", lambda s=active_sheet: self._handle_sheet_ai_refer(s, s.get_ai_selection_reference_text("populate"), "populate"), "populate fill cells"),
                 ]
@@ -3527,6 +3585,8 @@ class NoteProcessorWindow(QMainWindow):
                 f"```text\n{sel}\n```"
             )
         else:
+            if not self.ai_dock.include_doc_cb.isChecked():
+                self.statusBar().showMessage("Enable Include Document before sending a full-document rewrite.", 8000)
             prompt = (
                 "Please suggest an improved rewrite of the current document for clarity and flow. "
                 "Return only the revised Markdown text."

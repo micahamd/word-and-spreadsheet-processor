@@ -22,7 +22,7 @@ MarkItDown Word & Spreadsheet Processor brings a Word-style document editor, an 
 
 ### AI Assistant
 
-- **Choice of Models**: Chat beside your document or spreadsheet using Google Antigravity CLI, Gemini, Claude, DeepSeek, or local Ollama models.
+- **Choice of Models**: Chat beside your document or spreadsheet using Codex CLI, OpenAI, Google Antigravity CLI, Gemini, Claude, DeepSeek, or local Ollama models.
 - **Document Collaboration**: Review AI suggestions using **Track Changes** or manage document comments directly from the sidebar.
 - **Spreadsheet Awareness**: Reference selected spreadsheet cells, columns, or rows so the assistant can explain values or help populate your sheet.
 
@@ -49,6 +49,24 @@ python run_word_processor.py
 ```
 
 ---
+
+## OpenAI and Codex
+
+Choose a provider in **AI Settings**. The OpenAI provider uses the Responses API with `store=False`. Enter an API key or set `OPENAI_API_KEY`. API billing applies. The output limit is capped at 16,384 tokens.
+
+For Codex, install a current Codex CLI on PATH and sign in with `codex login`. Use **Test Connection** to check sign-in. The app uses `codex exec` with an ephemeral session in a temporary working folder, read-only sandboxing and user configuration disabled. Leave **CLI default** selected or type a supported model. Each turn returns a final answer for review. Changes are applied through the existing tracked changes or spreadsheet preview controls.
+
+Switching to either provider starts with document, comments, history and extra tabs deselected. Choose the context you want to share. Prompts, explicitly selected text, attachments and enabled context go to the provider. The app keeps its own local chat history.
+
+## Spreadsheet analysis
+
+Under **Data & Formulas**, select one rectangular range with a header row, category labels in column one, and 1–8 numeric columns with 2–500 data rows. Choose **Chart**, pick Column or Line and edit the title. **Add to sheet** saves a chart linked to the range. Reopen it from the Chart dropdown under **Worksheet charts**. Copy the preview, save a PNG or export a separate Excel workbook containing the displayed values and an editable chart.
+
+**Validate** limits new entries to a numeric range or blanks, including pasted and AI-proposed entries. Formulas cannot be entered in these cells. **Highlight** applies an amber fill to numbers above a threshold, including formula results. Select up to 5,000 cells and use **Clear rule** in the corresponding dialog to remove a rule. Save as XLSX or MDSheet to retain charts and rules. Other Excel rule types and custom chart layouts may change during conversion.
+
+## Publishing
+
+Choose **File → Publish Book or Reading Page** for a reflowable EPUB 3 or standalone HTML reading copy. Set title, author and language. Headings create navigation links. Comments and deleted text are excluded, insertions are included, and equations appear as LaTeX. Use embedded JPEG, PNG or GIF images. Use PDF for fixed layouts or drawings.
 
 ## Saving and recovery
 
