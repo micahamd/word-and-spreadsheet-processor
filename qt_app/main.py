@@ -506,6 +506,10 @@ class NoteProcessorWindow(QMainWindow):
         self._build_menu_bar()
         self._build_status_bar()
         self._wire_signals()
+        self.recovery = None
+        if not self._headless:
+            from .recovery import Recovery
+            self.recovery = Recovery(self)
         init_view_mode = str(self.settings.get("view_mode") or "print")
         self.ribbon.syncViewMode(init_view_mode)
         self._sync_status_view_mode(init_view_mode)
@@ -1042,6 +1046,8 @@ class NoteProcessorWindow(QMainWindow):
         return False
 
     def _refresh_tab_title(self, tab: QWidget) -> None:
+        if self.recovery and not self._tab_is_modified(tab) and getattr(tab, "file_path", None):
+            self.recovery.forget(tab)
         idx = self.tab_widget.indexOf(tab)
         if idx < 0:
             return
@@ -1842,6 +1848,8 @@ class NoteProcessorWindow(QMainWindow):
                 if not self.save_file():
                     return
 
+        if self.recovery:
+            self.recovery.forget(widget)
         if isinstance(widget, WordDocumentTab):
             self._tab_outlines.pop(id(widget), None)
             self._tab_stats.pop(id(widget), None)
@@ -4302,6 +4310,8 @@ class NoteProcessorWindow(QMainWindow):
                             return
 
         self._save_session_tabs()
+        if self.recovery:
+            self.recovery.close()
 
         if self.tts_manager is not None:
             try:
@@ -4352,6 +4362,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             window.new_document_tab()
 
     window.show()
+    window.recovery.offer()
     return int(app.exec())
 
 
