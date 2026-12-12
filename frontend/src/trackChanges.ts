@@ -654,6 +654,7 @@ export function applySuggestionHunks(
   const hardBreakType = schema.nodes.hardBreak;
   if (!insType || !delType || !paraType) return false;
 
+  if (replaceSelection && selection.empty) return false;
   const isSelectionReplace = replaceSelection && !selection.empty;
   const from = isSelectionReplace ? selection.from : 0;
   const to = isSelectionReplace ? selection.to : state.doc.content.size;
@@ -682,28 +683,46 @@ export function applySuggestionHunks(
 
   const tr = state.tr;
 
-  if (isSelectionReplace && selection.$from.sameParent(selection.$to)) {
-    // Inline replacement inside the same block: use hardBreak for newlines
-    const inlineNodes: PMNode[] = [];
+  if (isSelectionReplace) {
+    // Map each selected text block separately. Leave unchanged nodes and marks in place.
+    const ranges: Array<{ start: number; end: number }> = [];
+    let unsupported = false;
+    state.doc.nodesBetween(from, to, (node, pos) => {
+      if (node.isTextblock) {
+        ranges.push({ start: Math.max(from, pos + 1), end: Math.min(to, pos + node.nodeSize - 1) });
+        if (!node.type.allowsMarkType(insType) || !node.type.allowsMarkType(delType)) unsupported = true;
+      }
+      if ((node.isLeaf && !node.isText) || node.marks.some(m => m.type === insType || m.type === delType)) {
+        unsupported = true;
+      }
+    });
+    if (unsupported || !ranges.length) return false;
+    let block = 0;
+    let cursor = ranges[0].start;
     for (const h of hunks) {
-      const txt = String(h.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-      if (!txt) continue;
-      const marks = makeMarkForHunk(h);
-      const parts = txt.split('\n');
-      parts.forEach((part, idx) => {
-        if (part) {
-          inlineNodes.push(schema.text(part, marks));
+      if (h.op === 'equal' && h.text === '\n') {
+        if (cursor !== ranges[block].end || ++block >= ranges.length) return false;
+        cursor = ranges[block].start;
+        continue;
+      }
+      if (!h.text || h.text.includes('\n')) return false;
+      const start = tr.mapping.map(cursor);
+      if (h.op === 'insert') {
+        const original = state.doc.resolve(cursor);
+        const marks = original.nodeBefore?.marks ?? original.nodeAfter?.marks ?? [];
+        const mark = insType.create({ ...makeMarkForHunk(h)[0].attrs, changeId: nextChangeId('ai-ins') });
+        tr.insert(start, schema.text(h.text, mark.addToSet(marks)));
+      } else {
+        const end = cursor + h.text.length;
+        if (end > ranges[block].end || state.doc.textBetween(cursor, end) !== h.text) return false;
+        if (h.op === 'delete') {
+          const mark = delType.create({ ...makeMarkForHunk(h)[0].attrs, changeId: nextChangeId('ai-del') });
+          tr.addMark(start, tr.mapping.map(end), mark);
         }
-        if (idx < parts.length - 1 && hardBreakType) {
-          inlineNodes.push(hardBreakType.create());
-        }
-      });
+        cursor = end;
+      }
     }
-    if (inlineNodes.length > 0) {
-      tr.replaceWith(from, to, inlineNodes);
-    } else {
-      tr.delete(from, to);
-    }
+    if (block !== ranges.length - 1 || cursor !== ranges[block].end) return false;
   } else {
     // Whole-document or multi-block replacement: split on \n into paragraphs
     const paragraphs: PMNode[] = [];

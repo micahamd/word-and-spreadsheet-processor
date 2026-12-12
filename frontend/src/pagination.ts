@@ -17,6 +17,8 @@ export interface PageSetupLike {
   different_first_page?: boolean;
   margin_left_in?: number | null;
   margin_right_in?: number | null;
+  margin_top_in?: number | null;
+  margin_bottom_in?: number | null;
 }
 
 export interface PaginationInfo {
@@ -63,9 +65,9 @@ const PAGE_DIMENSIONS: Record<string, { width: number; height: number }> = {
 };
 
 const MARGIN_PAD_Y: Record<string, number> = {
-  normal: 72,
+  normal: 96,
   narrow: 48,
-  wide: 96,
+  wide: 144,
 };
 
 export const paginationPluginKey = new PluginKey<PaginationPluginState>('pagination');
@@ -123,12 +125,15 @@ export function refreshPagination(view?: EditorView): void {
 function computeBodyHeight(
   pageSize: string,
   orientation: 'portrait' | 'landscape',
-  margin: string
+  margin: string,
+  setup: PageSetupLike
 ): number {
   const dims = PAGE_DIMENSIONS[String(pageSize || 'letter').toLowerCase()] || PAGE_DIMENSIONS.letter;
   const pageHeight = orientation === 'landscape' ? dims.width : dims.height;
   const padY = MARGIN_PAD_Y[String(margin || 'normal').toLowerCase()] ?? 72;
-  return Math.max(320, pageHeight - (110 + padY));
+  const top = setup.margin_top_in ? setup.margin_top_in * 96 : padY;
+  const bottom = setup.margin_bottom_in ? setup.margin_bottom_in * 96 : padY;
+  return Math.max(96, pageHeight - top - bottom);
 }
 
 function createAutoBreakDOM(spec: AutoBreakSpec): HTMLElement {
@@ -217,7 +222,7 @@ function measureAndUpdate(view: EditorView): void {
 
   let activeOrientation: 'portrait' | 'landscape' = baseOrientation;
   let activeColumns: 1 | 2 | 3 = baseColumns;
-  let bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin);
+  let bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin, setup);
 
   const breaks: AutoBreakSpec[] = [];
   const pageRanges: PageRange[] = [];
@@ -275,7 +280,7 @@ function measureAndUpdate(view: EditorView): void {
       const nodeOri = node.attrs?.orientation;
       if (nodeOri === 'portrait' || nodeOri === 'landscape') {
         activeOrientation = nodeOri;
-        bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin);
+        bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin, setup);
       }
 
       if (typeName === 'sectionBreak') {
@@ -304,7 +309,7 @@ function measureAndUpdate(view: EditorView): void {
 
     if (currentViewMode === 'print') {
       if (acc > 0 && acc + blockH > bodyHeight) {
-        const fillerPx = Math.max(0, Math.min(bodyHeight - acc, bodyHeight * 0.85));
+        const fillerPx = Math.max(0, bodyHeight - acc);
         const showBreakPageNum = showPageNumbers && !(diffFirstPage && pageNum === 1);
         breaks.push({
           pos: offset,
@@ -319,16 +324,18 @@ function measureAndUpdate(view: EditorView): void {
         pageNum += 1;
         currentPageStart = offset;
         if (blockH > bodyHeight) {
-          pageNum += Math.floor(blockH / bodyHeight);
-          acc = blockH % bodyHeight;
+          const extra = Math.ceil(blockH / bodyHeight) - 1;
+          pageNum += extra;
+          acc = blockH - extra * bodyHeight;
         } else {
           acc = blockH;
         }
       } else {
         acc += blockH;
         if (acc > bodyHeight) {
-          pageNum += Math.floor(acc / bodyHeight);
-          acc = acc % bodyHeight;
+          const extra = Math.ceil(acc / bodyHeight) - 1;
+          pageNum += extra;
+          acc -= extra * bodyHeight;
         }
       }
     }
@@ -361,6 +368,8 @@ function measureAndUpdate(view: EditorView): void {
     baseOrientation,
     String(baseColumns),
     margin,
+    String(setup.margin_top_in),
+    String(setup.margin_bottom_in),
     String(marginLeftKey),
     String(marginRightKey),
     diffFirstPage ? '1' : '0',

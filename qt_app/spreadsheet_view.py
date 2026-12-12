@@ -62,7 +62,9 @@ from core.spreadsheet_io import (  # noqa: E402
     save_engine_to_spreadsheet,
     save_workbook_to_spreadsheet,
 )
+from core.safe_save import save_atomic
 from spreadsheet_tab import (  # noqa: E402
+    rename_sheet_refs,
     FormulaEngine,
     SpreadsheetPatchParser,
     _adjust_formula_for_structural_edit,
@@ -1288,6 +1290,7 @@ class QtSpreadsheetTab(QWidget):
         self.file_path: Optional[str] = None
         self.meta: Dict[str, Any] = {}
         self._modified: bool = False
+        self._protected_paths = set()
         self._is_dark: bool = False
         self._accent: Optional[str] = None
         self._theme_applied: bool = False
@@ -1648,9 +1651,13 @@ class QtSpreadsheetTab(QWidget):
             )
             self._fx_badge.setStyleSheet("color: #64748b; font-style: italic; font-weight: bold;")
             sep_style = "color: #cbd5e1; padding: 0px 2px;"
+        self.formula_edit.setAccessibleName("Formula bar")
+        self.cell_ref_label.setAccessibleName("Active cell")
         if acc:
             focus_css = f"QLineEdit:focus {{ border: 1px solid {acc}; }}"
-            self.formula_edit.setStyleSheet(focus_css)
+            self.formula_edit.setStyleSheet(
+                "QLineEdit { padding: 3px 8px; border-radius: 5px; }" + focus_css
+            )
             self.find_input.setStyleSheet(focus_css)
         else:
             self.formula_edit.setStyleSheet("")
@@ -1914,7 +1921,29 @@ class QtSpreadsheetTab(QWidget):
         ws = self._sheets[index]
         if ws.name == cleaned:
             return True
+        old = ws.name
         ws.name = cleaned
+
+        def rewrite(value):
+            return rename_sheet_refs(value, old, cleaned)
+
+        self._snapshot_current_sheet_state()
+        for sheet in self._sheets:
+            # Undo must not resurrect the previous sheet name.
+            for entry in sheet.undo_stack + sheet.redo_stack:
+                if entry["kind"] == "delta":
+                    for key, (before, after) in entry["raw"].items():
+                        entry["raw"][key] = (rewrite(before), rewrite(after))
+                else:
+                    for snapshot in (entry["before"], entry["after"]):
+                        snapshot["raw"] = {k: rewrite(v) for k, v in snapshot["raw"].items()}
+            for coord, value in sheet.engine.raw_cells.items():
+                sheet.engine.raw_cells[coord] = rewrite(value)
+        for sheet in self._sheets:
+            sheet.engine.recalculate_all()
+        self.model._invalidate_cache_coords(None)
+        self.model._emit_dirty_coords(set(self.engine.raw_cells))
+        self._sync_formula_bar_from_current()
         ws.meta["sheet_name"] = cleaned
         self.sheet_tab_bar.setTabText(index, cleaned)
         self._cached_ai_ctx_chars = None
@@ -2914,6 +2943,7 @@ class QtSpreadsheetTab(QWidget):
             active_idx = 0
 
         self._sheets = new_sheets
+        self._protected_paths.clear()
         self._relink_all_sheets()
         self.file_path = filepath
         self._active_sheet_idx = active_idx
@@ -2943,26 +2973,38 @@ class QtSpreadsheetTab(QWidget):
 
     def save_file(self, filepath: str) -> bool:
         """Save the workbook sheets to ``.xlsx/.csv/.tsv/.mdsheet``."""
+        if self.is_partial_export(filepath):
+            return False
+        if not self._write_workbook(filepath):
+            return False
+        self.file_path = filepath
+        self._modified = False
+        self.modifiedChanged.emit(False)
+        return True
+
+    def is_partial_export(self, filepath: str) -> bool:
+        return self.sheet_count() > 1 and filepath.lower().endswith((".csv", ".tsv"))
+
+    def export_active_sheet(self, filepath: str) -> bool:
+        """Export delimited data without changing workbook identity or saved state."""
+        return filepath.lower().endswith((".csv", ".tsv")) and self._write_workbook(filepath)
+
+    def _write_workbook(self, filepath: str) -> bool:
         self._snapshot_current_sheet_state()
         try:
-            ok = save_workbook_to_spreadsheet(
-                [(s.name, s.engine, s.meta) for s in self._sheets],
-                filepath,
-                active_index=self._active_sheet_idx,
-            )
+            sheets = [(s.name, s.engine, s.meta) for s in self._sheets]
+            save_atomic(filepath, lambda path: save_workbook_to_spreadsheet(
+                sheets, path, active_index=self._active_sheet_idx
+            ), self._protected_paths)
+            return True
         except Exception as exc:
             QMessageBox.critical(self, "Save Spreadsheet Failed", str(exc))
             return False
 
-        if ok:
-            self.file_path = filepath
-            self._modified = False
-            self.modifiedChanged.emit(False)
-        return bool(ok)
-
     def new_empty(self, rows: int = 100, cols: int = 26) -> None:
         """Reset to an empty single-sheet workbook of size ``rows`` x ``cols``."""
         self.file_path = None
+        self._protected_paths.clear()
         self.meta = {"sheet_name": "Sheet1"}
         self._cached_ai_ctx_chars = None
         self._xsheet_eval_stack.clear()

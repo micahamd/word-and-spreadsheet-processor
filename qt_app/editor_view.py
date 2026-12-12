@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -350,6 +351,7 @@ class WordDocumentTab(QWidget):
         self.profile = profile
         self.file_path: Optional[str] = file_path
         self.source_file_path: Optional[str] = file_path
+        self.protected_paths = set()
         self.tab_title: str = tab_title
         self.default_save_ext: str = default_save_ext
         self.is_modified: bool = False
@@ -471,6 +473,7 @@ class WordDocumentTab(QWidget):
         source_hdr.addWidget(self.apply_markdown_btn)
         source_layout.addLayout(source_hdr)
 
+        self._source_snapshot = None
         self.source_editor = QPlainTextEdit(self.source_pane)
         self.source_editor.setPlaceholderText("Markdown source preview / sync...")
         font = self.source_editor.font()
@@ -499,6 +502,9 @@ class WordDocumentTab(QWidget):
         esc_shortcut.activated.connect(self._hide_find_bar)
 
         # Wire Source Split actions
+        self.source_editor.document().modificationChanged.connect(
+            lambda pending: self.modifiedChanged.emit(self.is_modified or pending)
+        )
         self.refresh_markdown_btn.clicked.connect(self._refresh_source_markdown)
         self.apply_markdown_btn.clicked.connect(self._apply_source_markdown)
 
@@ -865,20 +871,50 @@ class WordDocumentTab(QWidget):
         if self.source_pane.isVisible():
             self.source_pane.hide()
             return
-        self._refresh_source_markdown()
+        if not self.source_editor.document().isModified():
+            self._refresh_source_markdown()
         self.source_pane.show()
         total_w = max(400, self.splitter.width() or self.width() or 800)
         self.splitter.setSizes([int(total_w * 0.6), int(total_w * 0.4)])
 
     def _refresh_source_markdown(self) -> None:
-        md_text = self.get_markdown_sync(include_deleted=False, include_comments=True)
+        if self.source_editor.document().isModified() and QMessageBox.question(
+            self, "Refresh Markdown", "Discard unapplied source edits?",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel
+        ) != QMessageBox.Yes:
+            return
+        try:
+            snapshot = self.get_payload_sync(strict=True)
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "Refresh Markdown", str(exc))
+            return
+        md_text = prosemirror_to_markdown(snapshot, include_deleted=False, include_comments=True)
+        self._source_snapshot = snapshot
         self.source_editor.setPlainText(md_text)
 
     def _apply_source_markdown(self) -> None:
+        if not self.source_editor.document().isModified():
+            return
+        try:
+            current = self.get_payload_sync(strict=True)
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "Apply Markdown", str(exc))
+            return
+        if current != self._source_snapshot and QMessageBox.question(
+            self, "Canvas changed", "Replace newer canvas edits with this Markdown?",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel
+        ) != QMessageBox.Yes:
+            return
         md_text = self.source_editor.toPlainText()
         base_path = os.path.dirname(self.file_path) if self.file_path else None
         payload = markdown_to_prosemirror(md_text, base_path=base_path)
         self.load_payload(payload)
+        try:
+            self._source_snapshot = self.get_payload_sync(strict=True)
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "Apply Markdown", str(exc))
+            return
+        self.source_editor.document().setModified(False)
         self.is_modified = True
         self.modifiedChanged.emit(True)
 
@@ -926,6 +962,8 @@ class WordDocumentTab(QWidget):
 
     def get_payload_sync(self, strict: bool = False) -> dict:
         if not self.is_ready:
+            if strict:
+                raise RuntimeError("Wait for the editor to finish loading before saving.")
             if self._pending_payload is not None:
                 return copy.deepcopy(self._pending_payload)
             return {
@@ -1083,12 +1121,16 @@ class WordDocumentTab(QWidget):
             f"{json.dumps(str(text or ''))});"
         )
 
-    def get_selected_text_sync(self) -> str:
+    def get_selected_text_sync(self, strict: bool = False) -> str:
+        if strict and not self.is_ready:
+            raise RuntimeError("Wait for the editor to finish loading.")
         if not self.is_ready:
             return ""
         res = self._run_js_sync(
-            "window.editorAPI ? window.editorAPI.getSelectedText() : '';"
+            "window.editorAPI ? window.editorAPI.getSelectedText() : null;"
         )
+        if strict and not isinstance(res, str):
+            raise RuntimeError("Could not read the current selection. Please retry.")
         return str(res) if res is not None else ""
 
     def get_markdown_sync(
@@ -1159,10 +1201,10 @@ class WordDocumentTab(QWidget):
     def set_page_setup(self, setup: dict) -> None:
         patch = dict(setup or {})
         merged = {**self._page_setup, **patch}
-        if "margin" in patch and "margin_left_in" not in patch:
-            merged["margin_left_in"] = None
-        if "margin" in patch and "margin_right_in" not in patch:
-            merged["margin_right_in"] = None
+        if "margin" in patch:
+            for side in ("top", "bottom", "left", "right"):
+                key = f"margin_{side}_in"
+                merged[key] = patch.get(key)
         self._page_setup = merged
         if not self.is_ready:
             if self._pending_payload is not None:
@@ -1391,7 +1433,8 @@ class WordDocumentTab(QWidget):
 
         left_m = _opt_margin("margin_left_in", m_in)
         right_m = _opt_margin("margin_right_in", m_in)
-        margins = QMarginsF(left_m, m_in, right_m, m_in)
+        margins = QMarginsF(left_m, _opt_margin("margin_top_in", m_in),
+                            right_m, _opt_margin("margin_bottom_in", m_in))
 
         return QPageLayout(page_size, orientation, margins, QPageLayout.Unit.Inch)
 

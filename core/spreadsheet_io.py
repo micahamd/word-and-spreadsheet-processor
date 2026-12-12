@@ -173,6 +173,11 @@ def _read_openpyxl_worksheet(sheet: Any, st_mod: Any) -> Tuple[Any, Dict[str, An
                     ):
                         cell_str = "'" + raw_cell_val
                 engine.set_cell(r_idx, c_idx, cell_str)
+                # Retain original typed values only while the raw cell is unchanged.
+                if cell.data_type in ("b", "d", "s"):
+                    meta.setdefault("xlsx_types", {})[(r_idx, c_idx)] = (
+                        cell_str, raw_cell_val, cell.data_type, cell.number_format
+                    )
 
             st: Dict[str, Any] = {}
             fill = getattr(cell, 'fill', None)
@@ -264,7 +269,12 @@ def _write_openpyxl_worksheet(
         ws_cell = ws.cell(row=r + 1, column=c + 1)
         if (r, c) in engine.raw_cells:
             raw_val = engine.raw_cells[(r, c)]
-            if isinstance(raw_val, str) and raw_val.startswith("'"):
+            original = meta.get("xlsx_types", {}).get((r, c))
+            if original and original[0] == raw_val:
+                ws_cell.value = original[1]
+                ws_cell.data_type = original[2]
+                ws_cell.number_format = original[3]
+            elif isinstance(raw_val, str) and raw_val.startswith("'"):
                 ws_cell.value = raw_val[1:]
                 ws_cell.data_type = 's'
                 ws_cell.quotePrefix = True

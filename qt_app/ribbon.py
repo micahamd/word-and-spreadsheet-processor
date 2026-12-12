@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QMenu,
     QSizePolicy,
+    QScrollArea,
     QStackedWidget,
     QTabWidget,
     QToolButton,
@@ -231,7 +232,7 @@ class WordRibbon(QWidget):
         self._current_highlight_color = "#fef08a"
         self._current_sheet_text_color = "#0f172a"
         self._current_sheet_fill_color = "#fef08a"
-        self._expanded_tab_height = 138
+        self._expanded_tab_height = 156
         self._icon_bindings: List[Tuple[QToolButton, str, int]] = []
 
         root = QVBoxLayout(self)
@@ -239,6 +240,9 @@ class WordRibbon(QWidget):
         root.setSpacing(0)
 
         self._quick_bar = self._build_quick_access_bar()
+        self._quick_labels = (self._qa_export_btn, self._qa_ai_btn, self._qa_read_btn, self._qa_theme_btn)
+        self._quick_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._quick_bar.setMinimumWidth(540)
         root.addWidget(self._quick_bar)
 
         self._tab_stack = QStackedWidget(self)
@@ -282,6 +286,14 @@ class WordRibbon(QWidget):
         root.addWidget(self._tab_stack)
 
     # ------------------------------------------------------------------ Helpers
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        style = (Qt.ToolButtonStyle.ToolButtonIconOnly if event.size().width() < 980
+                 else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        for button in self._quick_labels:
+            if button.toolButtonStyle() != style:
+                button.setToolButtonStyle(style)
 
     def _register_icon(self, btn: QToolButton, icon_name: str, size: int = 16) -> None:
         self._icon_bindings.append((btn, icon_name, int(size)))
@@ -349,6 +361,7 @@ class WordRibbon(QWidget):
 
     def _apply_tooltip(self, btn: QToolButton, tooltip: str, shortcut: str = "") -> None:
         if tooltip:
+            btn.setAccessibleName(tooltip)
             if shortcut and f"({shortcut})" not in tooltip:
                 btn.setToolTip(f"{tooltip} ({shortcut})")
             else:
@@ -460,7 +473,15 @@ class WordRibbon(QWidget):
         layout = QHBoxLayout(page)
         layout.setContentsMargins(6, 3, 6, 3)
         layout.setSpacing(4)
-        return page, layout
+        # Preserve each tab's scroll position and keep every action reachable at small widths.
+        area = QScrollArea(page.parentWidget())
+        area.setObjectName("RibbonScroll")
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidgetResizable(True)
+        area.setWidget(page)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        return area, layout
 
     def _make_section_break_btn(self) -> QToolButton:
         btn = self._make_compact_btn(

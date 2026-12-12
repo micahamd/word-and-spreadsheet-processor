@@ -50,6 +50,16 @@ python run_word_processor.py
 
 ---
 
+## Saving and recovery
+
+The desktop app stages document and workbook saves in the destination folder. On the first overwrite of an existing DOCX or XLSX in a tab, it keeps a copy beside the original, named like Report.original-xxxx.docx. These copies contain the original content. Review them before sharing a folder. Keep the original when working with complex Office files because some features may change during conversion.
+
+For workbooks with multiple sheets, CSV and TSV export only the active sheet. Save as XLSX or MDSheet to keep the workbook. Apply edits in the Markdown pane before saving, or choose Refresh to discard them.
+
+## Running the tests
+
+Run `python -m unittest discover` from the project root with the Python dependencies installed. The legacy Tk dialog test needs a desktop session. In `frontend`, run `npm ci`, `npm test`, and `npm run build` to check the editor and regenerate the packaged assets.
+
 ## Useful Shortcuts
 
 | Category | Action | Shortcut |

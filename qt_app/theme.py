@@ -599,8 +599,20 @@ QTabBar::close-button {{
     margin: 2px;
 }}
 
+QScrollArea#RibbonScroll QScrollBar:horizontal {{
+    height: 9px;
+    background: {panel_bg};
+}}
+QScrollArea#RibbonScroll QScrollBar::handle:horizontal {{
+    background: {border};
+    border-radius: 4px;
+    min-width: 32px;
+}}
+QScrollArea#RibbonScroll QScrollBar::handle:horizontal:hover {{
+    background: {accent};
+}}
 QLabel#RibbonGroupCaption {{
-    font-size: 7.5pt;
+    font-size: 8.5pt;
     color: {muted_fg};
     background: transparent;
 }}

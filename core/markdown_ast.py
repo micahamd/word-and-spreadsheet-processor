@@ -164,7 +164,7 @@ def _parse_doc_layout_header(md_text: str) -> Dict[str, Any]:
                     setup['footer_text'] = str(parsed_json.get('footer_text') or '')
                 if 'show_page_numbers' in parsed_json:
                     setup['show_page_numbers'] = bool(parsed_json['show_page_numbers'])
-                for mk in ('margin_left_in', 'margin_right_in'):
+                for mk in ('margin_left_in', 'margin_right_in', 'margin_top_in', 'margin_bottom_in'):
                     if parsed_json.get(mk) is not None:
                         try:
                             vf = float(parsed_json[mk])
@@ -217,18 +217,11 @@ def _parse_doc_layout_header(md_text: str) -> Dict[str, Any]:
                     setup['show_page_numbers'] = True
                 elif vl in ('false', '0', 'no'):
                     setup['show_page_numbers'] = False
-            elif key == 'margin_left_in':
+            elif key in ('margin_left_in', 'margin_right_in', 'margin_top_in', 'margin_bottom_in'):
                 try:
                     vf = float(val)
                     if vf > 0:
-                        setup['margin_left_in'] = round(vf, 4)
-                except ValueError:
-                    pass
-            elif key == 'margin_right_in':
-                try:
-                    vf = float(val)
-                    if vf > 0:
-                        setup['margin_right_in'] = round(vf, 4)
+                        setup[key] = round(vf, 4)
                 except ValueError:
                     pass
         break
@@ -1124,6 +1117,8 @@ def _is_non_default_setup(page_setup: dict) -> bool:
         or (page_setup.get('show_page_numbers') is False)
         or page_setup.get('margin_left_in') is not None
         or page_setup.get('margin_right_in') is not None
+        or page_setup.get('margin_top_in') is not None
+        or page_setup.get('margin_bottom_in') is not None
     )
 
 
@@ -1148,18 +1143,12 @@ def _format_doc_layout_line(page_setup: dict) -> str:
         parts.append(f'columns={cols}')
     if page_setup.get('different_first_page'):
         parts.append('different_first_page=true')
-    ml = page_setup.get('margin_left_in')
-    if ml is not None:
-        try:
-            parts.append(f'margin_left_in={float(ml):g}')
-        except (TypeError, ValueError):
-            pass
-    mr = page_setup.get('margin_right_in')
-    if mr is not None:
-        try:
-            parts.append(f'margin_right_in={float(mr):g}')
-        except (TypeError, ValueError):
-            pass
+    for key in ('margin_left_in', 'margin_right_in', 'margin_top_in', 'margin_bottom_in'):
+        if page_setup.get(key) is not None:
+            try:
+                parts.append(f'{key}={float(page_setup[key]):g}')
+            except (TypeError, ValueError):
+                pass
     hdr_txt = str(page_setup.get('header_text') or '').strip()
     if hdr_txt:
         parts.append('header_text="' + hdr_txt.replace('"', "'") + '"')

@@ -7,12 +7,12 @@
 :root,
 body[data-theme='light'] {
   color-scheme: light;
-  --desk-bg: #e8ecf2;
+  --desk-bg: #edf0f5;
   --desk-border: #cfd6e0;
   --page-bg: #ffffff;
   --page-fg: #1e293b;
   --page-muted: #64748b;
-  --page-shadow: 0 4px 20px rgba(15, 23, 42, 0.12), 0 1px 4px rgba(15, 23, 42, 0.08);
+  --page-shadow: 0 12px 34px -12px rgba(15, 23, 42, 0.16), 0 2px 5px rgba(15, 23, 42, 0.06);
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.14);
   --border-subtle: #cbd5e1;
@@ -26,7 +26,7 @@ body[data-theme='light'] {
   --table-selected-bg: rgba(37, 99, 235, 0.12);
   --selection-bg: rgba(37, 99, 235, 0.22);
   --editor-font: 'Calibri', 'Segoe UI', Georgia, sans-serif;
-  --editor-font-size: 11.5pt;
+  --editor-font-size: 11pt;
   --tc-ins-fg: #065f46;
   --tc-ins-bg: #d1fae5;
   --tc-ins-line: #10b981;
@@ -111,11 +111,13 @@ body {
   width: 100%;
   height: 100%;
   overflow: auto;
-  padding: 28px 24px 64px;
+  padding: clamp(12px, 2vw, 28px) 20px 64px;
+  scrollbar-gutter: stable both-edges;
   display: flex;
   justify-content: center;
   align-items: flex-start;
   background: var(--desk-bg);
+  justify-content: safe center;
 }
 
 #page-zoom-wrapper {
@@ -123,6 +125,7 @@ body {
   flex-direction: column;
   align-items: center;
   min-width: min-content;
+  margin-inline: auto;
 }
 
 /* -------------------------------------------------------------------------
@@ -194,10 +197,18 @@ body {
   --page-min-height: 960px;
 }
 
+#page-sheet .sheet-break-header {
+  min-height: var(--page-pad-top, var(--page-pad-y));
+}
+
+#page-sheet .sheet-break-footer {
+  min-height: var(--page-pad-bottom, var(--page-pad-y));
+}
+
 /* Margins */
 #page-sheet[data-margin='Normal'] {
   --page-pad-x: 96px;
-  --page-pad-y: 72px;
+  --page-pad-y: 96px;
 }
 #page-sheet[data-margin='Narrow'] {
   --page-pad-x: 48px;
@@ -205,7 +216,7 @@ body {
 }
 #page-sheet[data-margin='Wide'] {
   --page-pad-x: 144px;
-  --page-pad-y: 96px;
+  --page-pad-y: 144px;
 }
 
 /* -------------------------------------------------------------------------
@@ -226,8 +237,8 @@ body {
 
 #page-header-strip {
   border-bottom: 1px dashed transparent;
-  padding-top: 24px;
-  padding-bottom: 10px;
+  min-height: var(--page-pad-top, var(--page-pad-y));
+  padding-block: 3px;
 }
 
 #page-header-strip:hover,
@@ -238,8 +249,8 @@ body {
 #page-footer-strip {
   margin-top: auto;
   border-top: 1px dashed transparent;
-  padding-top: 10px;
-  padding-bottom: 24px;
+  min-height: var(--page-pad-bottom, var(--page-pad-y));
+  padding-block: 3px;
 }
 
 #page-footer-strip:hover,
@@ -285,7 +296,7 @@ body {
 
 #editor {
   flex: 1 1 auto;
-  padding: 14px var(--page-pad-right, var(--page-pad-x)) var(--page-pad-y) var(--page-pad-left, var(--page-pad-x));
+  padding: 0 var(--page-pad-right, var(--page-pad-x)) 0 var(--page-pad-left, var(--page-pad-x));
   display: flex;
   flex-direction: column;
 }

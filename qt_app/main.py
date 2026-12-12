@@ -60,6 +60,7 @@ from core.ai_suggestions import (
 )
 from core.docx_ast import DEFAULT_PAGE_SETUP, prosemirror_to_docx
 from core.markdown_ast import import_any_document_to_prosemirror, prosemirror_to_markdown
+from core.safe_save import save_atomic
 from core.spellcheck import get_spell_checker
 from qt_app.ai_dock import AIChatDock, AISettingsQtDialog
 from qt_app.command_palette import CommandEntry, CommandPaletteDialog
@@ -1030,7 +1031,7 @@ class NoteProcessorWindow(QMainWindow):
 
     def _tab_is_modified(self, tab: QWidget) -> bool:
         if isinstance(tab, WordDocumentTab):
-            return bool(tab.is_modified)
+            return bool(tab.is_modified or tab.source_editor.document().isModified())
         if isinstance(tab, QtSpreadsheetTab):
             return bool(tab.is_modified())
         return False
@@ -1450,7 +1451,7 @@ class NoteProcessorWindow(QMainWindow):
         """Save the active document or spreadsheet tab, prompting Save As if untitled."""
         sheet = self._current_sheet_tab()
         if sheet is not None:
-            if sheet.file_path:
+            if sheet.file_path and not sheet.is_partial_export(sheet.file_path):
                 ok = sheet.save_file(sheet.file_path)
                 if ok:
                     self._refresh_tab_title(sheet)
@@ -1523,6 +1524,12 @@ class NoteProcessorWindow(QMainWindow):
         out_path: str,
         is_markdown: bool,
     ) -> bool:
+        if tab.source_editor.document().isModified():
+            tab.source_pane.show()
+            tab.source_editor.setFocus()
+            QMessageBox.warning(self, "Unapplied Markdown",
+                                "Apply your Markdown changes or refresh the source before saving.")
+            return False
         fmt_label = "Markdown" if is_markdown else "Word (.docx)"
         self.set_process_activity("export", True, f"Saving {fmt_label}...")
         try:
@@ -1533,11 +1540,13 @@ class NoteProcessorWindow(QMainWindow):
                     include_deleted=False,
                     include_comments=True,
                 )
-                with open(out_path, "w", encoding="utf-8") as fh:
-                    fh.write(md_text)
+                def write_text(path):
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(md_text)
+                save_atomic(out_path, write_text, tab.protected_paths)
             else:
                 payload["theme_accent"] = self._active_accent()
-                prosemirror_to_docx(payload, out_path)
+                save_atomic(out_path, lambda path: prosemirror_to_docx(payload, path), tab.protected_paths)
         except Exception as exc:
             self.set_process_activity("export", False, "")
             if not self._headless:
@@ -1597,6 +1606,20 @@ class NoteProcessorWindow(QMainWindow):
             else:
                 out_path += ".xlsx"
 
+        if tab.is_partial_export(out_path):
+            if QMessageBox.question(
+                self, "Export active worksheet?",
+                f"Only {tab.active_sheet_name()} will be exported. Save the workbook separately "
+                "to keep all worksheets. Continue?",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+            ) != QMessageBox.Yes:
+                return False
+            if tab.export_active_sheet(out_path):
+                self.statusBar().showMessage(
+                    f"Exported only {tab.active_sheet_name()}. Save the workbook as XLSX or MDSheet.", 8000
+                )
+            # Never authorize closing a dirty workbook after a single-sheet export.
+            return False
         old_key = tab.file_path or f"sheet:{id(tab)}"
         ok = tab.save_file(out_path)
         if ok:
@@ -1608,14 +1631,7 @@ class NoteProcessorWindow(QMainWindow):
             if old_key != new_key and hasattr(self.ai_dock, "migrate_document_key"):
                 self.ai_dock.migrate_document_key(old_key, new_key)
             self.ai_dock.on_active_document_changed(new_key, is_spreadsheet=True)
-            saved_ext = os.path.splitext(out_path)[1].lower()
-            if saved_ext in (".csv", ".tsv") and hasattr(tab, "sheet_count") and tab.sheet_count() > 1:
-                self.statusBar().showMessage(
-                    f"Saved active sheet '{tab.active_sheet_name()}' to {os.path.basename(out_path)}",
-                    5000,
-                )
-            else:
-                self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
+            self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
         return ok
 
     def export_pdf(self) -> None:
@@ -2420,6 +2436,10 @@ class NoteProcessorWindow(QMainWindow):
         self.settings["footer_text"] = vals["footer_text"]
         self.settings["show_page_numbers"] = vals["show_page_numbers"]
         self._persist_settings()
+        if vals["margin"] == target._page_setup.get("margin"):
+            for side in ("top", "bottom", "left", "right"):
+                key = f"margin_{side}_in"
+                vals[key] = target._page_setup.get(key)
         target.set_page_setup(vals)
         self.ribbon.syncPageSetup(target._page_setup)
         if hasattr(self.ribbon, "syncColumns"):
@@ -3503,7 +3523,7 @@ class NoteProcessorWindow(QMainWindow):
         if sel:
             prompt = (
                 "Please rewrite the following selected excerpt for clarity, flow, and conciseness. "
-                "Return only the revised text:\n\n"
+                "Keep the same number of paragraphs. Return only the revised text:\n\n"
                 f"```text\n{sel}\n```"
             )
         else:
@@ -3528,14 +3548,37 @@ class NoteProcessorWindow(QMainWindow):
         if not revised.strip():
             return
 
-        selected = doc.get_selected_text_sync()
-        if selected and selected.strip() and "\n" not in selected and len(selected) < 1200:
-            hunks = compute_track_change_hunks(selected, revised, author="AI Assistant")
-            ok = doc.apply_ai_suggestion(hunks, replace_selection=True)
+        try:
+            selected = doc.get_selected_text_sync(strict=True)
+        except RuntimeError as exc:
+            self.statusBar().showMessage(str(exc), 6000)
+            return
+        if selected:
+            # Never widen a selection to the whole document. Preserve paragraph boundaries.
+            before = selected.split("\n")
+            after = revised.replace("\r\n", "\n").split("\n")
+            ok = False
+            if len(before) == len(after):
+                hunks = []
+                for index, (old, new) in enumerate(zip(before, after)):
+                    if index:
+                        hunks.append({"op": "equal", "text": "\n"})
+                    hunks.extend(compute_track_change_hunks(old, new, author="AI Assistant"))
+                ok = doc.apply_ai_suggestion(hunks, replace_selection=True)
+            if not ok:
+                self.statusBar().showMessage(
+                    "Rewrite skipped. Select plain text with matching paragraph counts and retry.", 8000
+                )
+                return
             summary_msg = "Applied AI rewrite as Track Changes"
         else:
+            try:
+                payload = doc.get_payload_sync(strict=True)
+            except RuntimeError as exc:
+                self.statusBar().showMessage(str(exc), 6000)
+                return
             diff_result = compute_ast_track_changes(
-                doc.get_payload_sync(),
+                payload,
                 revised,
                 author="AI Assistant",
             )

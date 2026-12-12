@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test test/selection.test.mjs",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {

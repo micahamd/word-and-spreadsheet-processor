@@ -45,6 +45,8 @@ DEFAULT_PAGE_SETUP: Dict[str, Any] = {
     'different_first_page': False,
     'margin_left_in': None,
     'margin_right_in': None,
+    'margin_top_in': None,
+    'margin_bottom_in': None,
 }
 
 PAGE_DIMENSIONS: Dict[str, Tuple[float, float]] = {
@@ -666,20 +668,15 @@ def _parse_page_setup(
             pg_mar = sect_pr.find(_wtag('pgMar'))
         if pg_mar is not None:
             left_tw = _safe_int(pg_mar.get(_wtag('left')))
-            right_tw = _safe_int(pg_mar.get(_wtag('right')))
             top_tw = _safe_int(pg_mar.get(_wtag('top')))
             ref_tw = top_tw if top_tw is not None else left_tw
             if ref_tw is not None:
                 setup['margin'] = _detect_margin_name(ref_tw / _TWIPS_PER_INCH)
             preset_in = MARGIN_INCHES.get(setup['margin'], 1.0)
-            if left_tw is not None:
-                left_in = round(left_tw / _TWIPS_PER_INCH, 4)
-                if abs(left_in - preset_in) > 0.02:
-                    setup['margin_left_in'] = left_in
-            if right_tw is not None:
-                right_in = round(right_tw / _TWIPS_PER_INCH, 4)
-                if abs(right_in - preset_in) > 0.02:
-                    setup['margin_right_in'] = right_in
+            for side in ('top', 'bottom', 'left', 'right'):
+                twips = _safe_int(pg_mar.get(_wtag(side)))
+                if twips is not None and twips > 0 and twips != round(preset_in * _TWIPS_PER_INCH):
+                    setup[f'margin_{side}_in'] = round(twips / _TWIPS_PER_INCH, 4)
 
         if _is_bool_prop_on(ref_sect_pr.find(_wtag('titlePg'))):
             setup['different_first_page'] = True
@@ -713,9 +710,7 @@ def _parse_page_setup(
         footer_parts = sorted(n for n in names if re.fullmatch(r'word/footer\d*\.xml', n))
 
     saw_page_field = False
-    saw_hf_xml = False
     for hp in header_parts:
-        saw_hf_xml = True
         txt, has_pg = _extract_hf_text_and_page_flag(zf.read(hp), parser)
         if has_pg:
             saw_page_field = True
@@ -723,15 +718,13 @@ def _parse_page_setup(
             setup['header_text'] = txt
 
     for fp in footer_parts:
-        saw_hf_xml = True
         txt, has_pg = _extract_hf_text_and_page_flag(zf.read(fp), parser)
         if has_pg:
             saw_page_field = True
         if txt and not setup['footer_text']:
             setup['footer_text'] = txt
 
-    if saw_hf_xml:
-        setup['show_page_numbers'] = saw_page_field
+    setup['show_page_numbers'] = saw_page_field
     return setup
 
 
@@ -2323,16 +2316,13 @@ def _configure_docx_section(
     mg_name = _MARGIN_CANON.get(mg_raw, 'Normal')
     m_in = MARGIN_INCHES.get(mg_name, 1.0)
 
-    raw_ml = page_setup.get('margin_left_in')
-    raw_mr = page_setup.get('margin_right_in')
-    try:
-        left_in = max(0.25, min(4.0, float(raw_ml))) if raw_ml is not None else m_in
-    except (TypeError, ValueError):
-        left_in = m_in
-    try:
-        right_in = max(0.25, min(4.0, float(raw_mr))) if raw_mr is not None else m_in
-    except (TypeError, ValueError):
-        right_in = m_in
+    def margin(side):
+        try:
+            return max(0.25, min(4.0, float(page_setup.get(f'margin_{side}_in'))))
+        except (TypeError, ValueError):
+            return m_in
+
+    left_in, right_in = margin('left'), margin('right')
 
     raw_ori = orientation_override or page_setup.get('orientation') or 'portrait'
     orient = 'landscape' if str(raw_ori).strip().lower() == 'landscape' else 'portrait'
@@ -2346,8 +2336,8 @@ def _configure_docx_section(
 
     section.page_width = Inches(eff_w)
     section.page_height = Inches(eff_h)
-    section.top_margin = Inches(m_in)
-    section.bottom_margin = Inches(m_in)
+    section.top_margin = Inches(margin('top'))
+    section.bottom_margin = Inches(margin('bottom'))
     section.left_margin = Inches(left_in)
     section.right_margin = Inches(right_in)
 

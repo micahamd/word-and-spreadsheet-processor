@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 
 
 # Muted slate (#475569) for headers/footers and light slate (#cbd5e1) for hairline rule

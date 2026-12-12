@@ -16,7 +16,7 @@ from typing import Dict, List, Tuple, Optional, Any
 
 # Try importing fitz (PyMuPDF)
 try:
-    import fitz
+    import pymupdf as fitz
     FITZ_AVAILABLE = True
 except ImportError:
     FITZ_AVAILABLE = False

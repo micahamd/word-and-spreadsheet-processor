@@ -95,6 +95,8 @@ interface PageSetup {
   different_first_page?: boolean;
   margin_left_in?: number | null;
   margin_right_in?: number | null;
+  margin_top_in?: number | null;
+  margin_bottom_in?: number | null;
   [key: string]: unknown;
 }
 
@@ -109,6 +111,8 @@ const DEFAULT_PAGE_SETUP: PageSetup = {
   different_first_page: false,
   margin_left_in: null,
   margin_right_in: null,
+  margin_top_in: null,
+  margin_bottom_in: null,
 };
 
 let currentPageSetup: PageSetup = { ...DEFAULT_PAGE_SETUP };
@@ -485,6 +489,14 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
   }
   merged.page_size = normalizePageSize(merged.page_size);
   merged.orientation = String(merged.orientation || '').toLowerCase() === 'landscape' ? 'landscape' : 'portrait';
+  for (const side of ['top', 'bottom'] as const) {
+    const key = ('margin_' + side + '_in') as 'margin_top_in' | 'margin_bottom_in';
+    const value = 'margin' in patch && !(key in patch) ? null : merged[key];
+    merged[key] = typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? Math.max(0.25, Math.min(4, value)) : null;
+    if (merged[key] === null) pageSheetEl?.style.removeProperty('--page-pad-' + side);
+    else pageSheetEl?.style.setProperty('--page-pad-' + side, String(merged[key] * 96) + 'px');
+  }
   merged.margin = normalizeMargin(merged.margin);
   merged.header_text = String(merged.header_text ?? '');
   merged.footer_text = String(merged.footer_text ?? '');

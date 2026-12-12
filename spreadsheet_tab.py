@@ -670,6 +670,26 @@ def _wrap_unary_minus_before_pow(chunk: str) -> str:
     return s
 
 
+_SHEET_TOKEN = re.compile(
+    r'"(?:[^"]|"")*"|(?<![\w.\]])(?:'
+    r"'(?P<quoted>(?:''|[^'])+)'|(?P<bare>[\w.]+))!"
+)
+
+
+def rename_sheet_refs(raw: str, old: str, new: str) -> str:
+    """Rewrite local qualifiers only, skipping quoted strings and external workbooks."""
+    if not raw.startswith("="):
+        return raw
+
+    def replace(match):
+        name = match["quoted"] or match["bare"]
+        if name and name.replace("''", "'").casefold() == old.casefold():
+            return "'" + new.replace("'", "''") + "'!"
+        return match[0]
+
+    return _SHEET_TOKEN.sub(replace, raw)
+
+
 def preprocess_excel_formula(expr: str) -> str:
     """Transform Excel formula syntax ($A$1, $E:$E, $1:$5, <>, =, ^, %, ranges, cross-sheet refs) to AST-evaluable Python."""
     cleaned = expr.strip()
@@ -1171,7 +1191,9 @@ class FormulaEngine:
         try:
             dec_val = decimal.Decimal(str(num))
             quant = decimal.Decimal(f"1e{-d}")
-            rounded = dec_val.quantize(quant, rounding=rounding_mode)
+            with decimal.localcontext() as ctx:
+                ctx.prec = max(ctx.prec, dec_val.adjusted() + d + 2)
+                rounded = dec_val.quantize(quant, rounding=rounding_mode)
             f_res = float(rounded)
             return f_res if math.isfinite(f_res) else self.ERROR_VALUE
         except Exception:
@@ -1198,21 +1220,7 @@ class FormulaEngine:
         return sum(nums) / len(nums)
 
     def _fn_round(self, val: Any, digits: Any = 0) -> Union[float, str]:
-        err = self._find_first_error((val, digits))
-        if err is not None:
-            return err
-        num = self._to_scalar_number(val)
-        d_num = self._to_scalar_number(digits)
-        if num is None or d_num is None:
-            return self.ERROR_VALUE
-        try:
-            d = int(d_num)
-            rounded = round(num, d)
-            if not math.isfinite(rounded):
-                return self.ERROR_VALUE
-            return int(rounded) if d == 0 else rounded
-        except Exception:
-            return self.ERROR_VALUE
+        return self._decimal_round_mode(val, digits, decimal.ROUND_HALF_UP)
 
     def _fn_roundup(self, val: Any, digits: Any = 0) -> Union[float, str]:
         return self._decimal_round_mode(val, digits, decimal.ROUND_UP)

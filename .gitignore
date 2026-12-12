@@ -61,7 +61,6 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
-test_spreadsheet_ai.py
 
 # Frontend
 node_modules/
