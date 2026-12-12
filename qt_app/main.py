@@ -60,7 +60,8 @@ from core.ai_suggestions import (
 )
 from core.docx_ast import DEFAULT_PAGE_SETUP, prosemirror_to_docx
 from core.markdown_ast import import_any_document_to_prosemirror, prosemirror_to_markdown
-from core.safe_save import save_atomic
+from core.safe_save import save_atomic, file_stamp
+from core.docx_ast import preserve_docx_text
 from core.publishing import publish
 from core.spellcheck import get_spell_checker
 from qt_app.ai_dock import AIChatDock, AISettingsQtDialog
@@ -1323,6 +1324,7 @@ class NoteProcessorWindow(QMainWindow):
         if not tab.load_file(filepath):
             tab.deleteLater()
             return None
+        tab.saved_stamp = file_stamp(filepath)
         self._wire_sheet_tab(tab)
         idx = self.tab_widget.addTab(tab, os.path.basename(filepath))
         self.tab_widget.setCurrentIndex(idx)
@@ -1361,6 +1363,7 @@ class NoteProcessorWindow(QMainWindow):
             default_save_ext=default_ext,
         )
         tab.source_file_path = filepath
+        tab.saved_stamp = file_stamp(tab.file_path)
         self._configure_word_tab(tab)
         tab.load_payload(payload)
 
@@ -1451,13 +1454,26 @@ class NoteProcessorWindow(QMainWindow):
             self._import_workers.remove(worker)
         worker.deleteLater()
 
+    def _changed_on_disk(self, tab, target):
+        if not tab.file_path or os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(tab.file_path)):
+            return False
+        if file_stamp(target) == getattr(tab, "saved_stamp", None):
+            return False
+        if not self._headless:
+            QMessageBox.warning(self, "File changed on disk",
+                                "Another program changed or removed this file. Use Save As to keep your edits separately.")
+        return True
+
     def save_file(self) -> bool:
         """Save the active document or spreadsheet tab, prompting Save As if untitled."""
         sheet = self._current_sheet_tab()
         if sheet is not None:
             if sheet.file_path and not sheet.is_partial_export(sheet.file_path):
+                if self._changed_on_disk(sheet, sheet.file_path):
+                    return False
                 ok = sheet.save_file(sheet.file_path)
                 if ok:
+                    sheet.saved_stamp = file_stamp(sheet.file_path)
                     self._refresh_tab_title(sheet)
                     self._add_recent_file(sheet.file_path)
                     self.statusBar().showMessage(f"Saved {os.path.basename(sheet.file_path)}", 3000)
@@ -1528,6 +1544,8 @@ class NoteProcessorWindow(QMainWindow):
         out_path: str,
         is_markdown: bool,
     ) -> bool:
+        if self._changed_on_disk(tab, out_path):
+            return False
         if tab.source_editor.document().isModified():
             tab.source_pane.show()
             tab.source_editor.setFocus()
@@ -1550,7 +1568,15 @@ class NoteProcessorWindow(QMainWindow):
                 save_atomic(out_path, write_text, tab.protected_paths)
             else:
                 payload["theme_accent"] = self._active_accent()
-                save_atomic(out_path, lambda path: prosemirror_to_docx(payload, path), tab.protected_paths)
+                preserved = False
+                def write_docx(path):
+                    nonlocal preserved
+                    if tab.docx_baseline and file_stamp(tab.file_path) == tab.saved_stamp and tab.saved_stamp:
+                        preserved = preserve_docx_text(tab.file_path, tab.docx_baseline, payload, path)
+                    return preserved or prosemirror_to_docx(payload, path)
+                save_atomic(out_path, write_docx, tab.protected_paths)
+            tab.saved_stamp = file_stamp(out_path)
+            tab.docx_baseline = payload if not is_markdown and preserved else None
         except Exception as exc:
             self.set_process_activity("export", False, "")
             if not self._headless:
@@ -1610,6 +1636,8 @@ class NoteProcessorWindow(QMainWindow):
             else:
                 out_path += ".xlsx"
 
+        if self._changed_on_disk(tab, out_path):
+            return False
         if tab.is_partial_export(out_path):
             if QMessageBox.question(
                 self, "Export active worksheet?",
@@ -1627,6 +1655,7 @@ class NoteProcessorWindow(QMainWindow):
         old_key = tab.file_path or f"sheet:{id(tab)}"
         ok = tab.save_file(out_path)
         if ok:
+            tab.saved_stamp = file_stamp(out_path)
             tab.tab_title = os.path.basename(out_path)  # type: ignore[attr-defined]
             self._refresh_tab_title(tab)
             self._update_format_badge(tab)

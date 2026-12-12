@@ -3721,6 +3721,53 @@ def _populate_blocks(
     _close_open_comments(comment_ctx)
 
 
+def preserve_docx_text(source, before, after, output_path):
+    """Patch only unambiguous text runs. Decline structural, review or style changes."""
+    if not source or not before or not str(source).lower().endswith(".docx"):
+        return False
+    if any(before.get(k) != after.get(k) for k in ("page_setup", "comments")):
+        return False
+    old = before["doc"].get("content", [])
+    new = after["doc"].get("content", [])
+    if len(old) != len(new):
+        return False
+    if old == new:
+        import shutil
+        shutil.copyfile(source, output_path)
+        return True
+    with zipfile.ZipFile(source) as original:
+        if any(n.startswith("_xmlsignatures/") for n in original.namelist()):
+            return False
+        root = etree.fromstring(original.read("word/document.xml"),
+                                etree.XMLParser(resolve_entities=False, no_network=True))
+        blocks = [el for el in root.find(_wtag("body")) if el.tag != _wtag("sectPr")]
+        if len(blocks) != len(old):
+            return False
+        for element, previous, current in zip(blocks, old, new):
+            if previous == current:
+                continue
+            if element.tag != _wtag("p") or previous["type"] not in ("heading", "paragraph"):
+                return False
+            texts = element.findall("./" + _wtag("r") + "/" + _wtag("t"))
+            parts = previous.get("content", [])
+            if len(parts) != len(texts) or not parts or len(current.get("content", [])) != len(parts):
+                return False
+            expected = copy.deepcopy(previous)
+            for xml, part, updated in zip(texts, expected["content"], current["content"]):
+                if part["type"] != "text" or xml.text != part["text"] or not updated.get("text"):
+                    return False
+                if part["text"] != updated["text"]:
+                    part["text"] = xml.text = updated["text"]
+                    xml.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            if expected != current:
+                return False
+        data = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+        with zipfile.ZipFile(output_path, "w") as target:
+            for info in original.infolist():
+                target.writestr(copy.copy(info), data if info.filename == "word/document.xml" else original.read(info))
+    return True
+
+
 def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
     """Serialize a ProseMirror document payload {'doc', 'comments', 'page_setup'} to a .docx file."""
     if not DOCX_AVAILABLE:

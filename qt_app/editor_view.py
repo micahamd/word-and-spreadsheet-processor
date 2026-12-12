@@ -352,6 +352,8 @@ class WordDocumentTab(QWidget):
         self.file_path: Optional[str] = file_path
         self.source_file_path: Optional[str] = file_path
         self.protected_paths = set()
+        self.docx_baseline = None
+        self._capture_import = bool(file_path and file_path.lower().endswith(".docx"))
         self.tab_title: str = tab_title
         self.default_save_ext: str = default_save_ext
         self.is_modified: bool = False
@@ -956,7 +958,15 @@ class WordDocumentTab(QWidget):
             return
 
         payload_json = json.dumps(data)
-        self._run_js(f"window.editorAPI && window.editorAPI.loadPayload({payload_json});")
+        script = f"window.editorAPI && window.editorAPI.loadPayload({payload_json});"
+        if self._capture_import:
+            self._capture_import = False
+            def remember(data):
+                if isinstance(data, str) and not self._is_closed:
+                    self.docx_baseline = json.loads(data)
+            self._run_js(script + "JSON.stringify(window.editorAPI.getPayload());", remember)
+        else:
+            self._run_js(script)
         self.is_modified = False
         self.modifiedChanged.emit(False)
 

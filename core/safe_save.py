@@ -6,9 +6,20 @@ import shutil
 import tempfile
 
 
+def file_stamp(path):
+    if not path:
+        return None
+    try:
+        stat = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
 def save_atomic(path, writer, protected):
     """Keep one original per Office destination per editing session."""
     target = Path(path).resolve()
+    initial = file_stamp(target)
     with tempfile.NamedTemporaryFile(dir=target.parent, suffix=target.suffix, delete=False) as f:
         staged = Path(f.name)
     try:
@@ -22,6 +33,8 @@ def save_atomic(path, writer, protected):
             ) as backup:
                 with target.open("rb") as src:
                     shutil.copyfileobj(src, backup)
+        if file_stamp(target) != initial:
+            raise OSError("Destination changed during save. Save your edits to another file.")
         os.replace(staged, target)
         protected.add(target)
     finally:

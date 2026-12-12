@@ -50,6 +50,27 @@ class OfficeTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"second")
         self.assertEqual([p.read_bytes() for p in self.root.glob("*.original-*.xlsx")], [b"original"])
 
+    def test_conservative_docx_patch(self):
+        import copy
+        from zipfile import ZipFile
+        from core.docx_ast import preserve_docx_text
+        doc = Document()
+        doc.add_paragraph("Original")
+        source, out = self.root / "a.docx", self.root / "b.docx"
+        doc.save(source)
+        with ZipFile(source, "a") as archive:
+            archive.writestr("customXml/untouched.xml", "<test/>")
+        before = docx_to_prosemirror(str(source))
+        after = copy.deepcopy(before)
+        node = after["doc"]["content"][0]["content"][0]
+        node["text"] = "Updated"
+        self.assertTrue(preserve_docx_text(source, before, after, out))
+        self.assertEqual(Document(out).paragraphs[0].text, "Updated")
+        with ZipFile(out) as archive:
+            self.assertEqual(archive.read("customXml/untouched.xml"), b"<test/>")
+        node["marks"] = [{"type":"bold"}]
+        self.assertFalse(preserve_docx_text(source, before, after, out))
+
     def test_docx_roundtrip(self):
         original = self.root / "source.docx"
         doc = Document()
