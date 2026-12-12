@@ -127,7 +127,7 @@ def extract_ai_rewrite_text(ai_response: str) -> str:
     return text
 
 
-def format_comments_for_ai(comments: List[dict]) -> str:
+def format_comments_for_ai(comments: List[dict], *, instructions: bool = True) -> str:
     """Format document comment threads and reply chains into an AI-readable summary."""
     threads = [c for c in (comments or []) if isinstance(c, dict) and str(c.get('id') or '').strip()]
     if not threads:
@@ -145,6 +145,8 @@ def format_comments_for_ai(comments: List[dict]) -> str:
             '{"action": "add", "quote": "exact text", "text": "..."}.'
         ),
     ]
+    if not instructions:
+        lines.pop()
     for c in threads:
         cid = str(c.get('id') or '').strip()
         status = 'Resolved' if c.get('resolved') else 'Open'

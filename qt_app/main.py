@@ -56,7 +56,6 @@ from core.ai_suggestions import (
     compute_track_change_hunks,
     extract_ai_comment_actions,
     extract_ai_rewrite_text,
-    format_comments_for_ai,
 )
 from core.docx_ast import DEFAULT_PAGE_SETUP, prosemirror_to_docx
 from core.markdown_ast import import_any_document_to_prosemirror, prosemirror_to_markdown
@@ -550,6 +549,7 @@ class NoteProcessorWindow(QMainWindow):
         self.ai_dock.hide()
 
         self.ai_dock.set_document_context_provider(self._provide_ai_context)
+        self.ai_dock.live_target = lambda: self._tab_doc_key(self._current_tab())
         if hasattr(self.ai_dock, "set_document_size_provider"):
             self.ai_dock.set_document_size_provider(self._provide_ai_context_size)
         if hasattr(self.ai_dock, "set_open_tabs_provider"):
@@ -3503,19 +3503,14 @@ class NoteProcessorWindow(QMainWindow):
         return ""
 
     def _extract_tab_context(
-        self, tab: Optional[QWidget], include_comments: bool = True
+        self, tab: Optional[QWidget], include_comments: bool = True, **options
     ) -> Tuple[Optional[str], str, str, bool]:
         if isinstance(tab, WordDocumentTab):
             doc_key = self._tab_doc_key(tab)
             title = self._tab_clean_title(tab)
-            comments = list(getattr(tab, "_comments", None) or [])
-            want_comments = bool(include_comments) and bool(comments)
-            ctx = tab.get_markdown_sync(include_deleted=False, include_comments=want_comments)
-            if want_comments:
-                ctx = comments_manager.update_document_comments_store(ctx, []).rstrip()
-                formatted_comments = format_comments_for_ai(comments)
-                if formatted_comments:
-                    ctx = f"{ctx}\n\n{formatted_comments}\n" if ctx else f"{formatted_comments}\n"
+            from core.ai_context import document_context
+            ctx = document_context(tab.get_payload_sync(strict=True),
+                                   include_comments=include_comments, **options)
             return (doc_key, title, ctx, False)
 
         if isinstance(tab, QtSpreadsheetTab):
@@ -3563,8 +3558,8 @@ class NoteProcessorWindow(QMainWindow):
 
         return (None, 0, False)
 
-    def _provide_ai_context(self, include_comments: bool = True) -> Tuple[Optional[str], str, str, bool]:
-        return self._extract_tab_context(self._current_tab(), include_comments=include_comments)
+    def _provide_ai_context(self, include_comments: bool = True, **options) -> Tuple[Optional[str], str, str, bool]:
+        return self._extract_tab_context(self._current_tab(), include_comments=include_comments, **options)
 
     def _provide_ai_context_size(self, include_comments: bool = True) -> Tuple[Optional[str], int, bool]:
         return self._extract_tab_context_size(self._current_tab(), include_comments=include_comments)
@@ -3589,14 +3584,14 @@ class NoteProcessorWindow(QMainWindow):
         return tabs
 
     def _provide_tab_context_by_key(
-        self, tab_key: str, include_comments: bool = True
+        self, tab_key: str, include_comments: bool = True, **options
     ) -> Optional[Tuple[Optional[str], str, str, bool]]:
         if not tab_key:
             return None
         for i in range(self.tab_widget.count()):
             w = self.tab_widget.widget(i)
             if self._tab_doc_key(w) == tab_key:
-                return self._extract_tab_context(w, include_comments=include_comments)
+                return self._extract_tab_context(w, include_comments=include_comments, reference=True, **options)
         return None
 
     def _trigger_ai_rewrite_prompt(

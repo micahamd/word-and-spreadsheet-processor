@@ -1639,6 +1639,7 @@ class AIChatDock(QDockWidget):
             if self.settings.provider in ("openai", "codex") and hasattr(self, "include_doc_cb"):
                 self.include_doc_cb.setChecked(False)
                 self.include_comments_cb.setChecked(False)
+                self.revisions_cb.setChecked(False)
                 self.include_history_cb.setChecked(False)
                 self._extra_tabs_by_chat.clear()
                 self.clear_included_other_tabs()
@@ -1768,6 +1769,17 @@ class AIChatDock(QDockWidget):
         ctx_row.addWidget(self.other_tabs_btn)
 
         root.addWidget(ctx_widget)
+        scope = QHBoxLayout()
+        self.revisions_cb = QCheckBox("Tracked changes")
+        self.revisions_cb.setToolTip("Include deleted text and change authors in selected documents.")
+        self.full_cb = QCheckBox("Full text")
+        self.full_cb.setToolTip("Bypass automatic section and cell selection. Large requests may exceed provider limits.")
+        scope.addWidget(self.revisions_cb)
+        scope.addWidget(self.full_cb)
+        self.last_request = QLabel()
+        scope.addWidget(self.last_request)
+        scope.addStretch()
+        root.addLayout(scope)
 
         # ---- Extra Included Tabs Pill Bar ------------------------------
         self.extra_tabs_bar = QWidget(container)
@@ -2400,11 +2412,14 @@ class AIChatDock(QDockWidget):
     def on_active_document_changed(self, doc_key: Optional[str], is_spreadsheet: bool = False) -> None:
         """Switch active document history and refresh sheet/doc context."""
         self._is_spreadsheet = bool(is_spreadsheet)
-        self.include_comments_cb.setVisible(not self._is_spreadsheet)
+        self.include_comments_cb.setVisible(True)
         self.include_doc_cb.setText("Include Sheet" if self._is_spreadsheet else "Include Document")
         self.sheet_ref_bar.setVisible(self._is_spreadsheet)
         if doc_key != self._current_doc_key:
             self._current_doc_key = doc_key
+            self.last_request.clear()
+            self.full_cb.setChecked(False)
+            self.revisions_cb.setChecked(False)
             if doc_key:
                 self._active_branch_id = self.history_manager.get_active_branch_id(doc_key)
                 self._messages = list(
@@ -2710,7 +2725,7 @@ class AIChatDock(QDockWidget):
     def _refresh_context_meter(self) -> None:
         est = self.estimate_context_tokens()
         tok = est["total"]
-        text = f"~{tok:,} tokens"
+        text = f"Full estimate ~{tok:,} tokens"
         if tok >= 100000:
             color = "#f87171" if self._is_dark else "#dc2626"
         elif tok >= 32000:
@@ -2975,10 +2990,19 @@ class AIChatDock(QDockWidget):
             parent=self.feed_widget,
         )
         card.copyRequested.connect(self._copy_text)
-        card.suggestRequested.connect(self.suggestTrackChangesRequested.emit)
-        card.insertRequested.connect(self.insertAtCursorRequested.emit)
-        card.applyCommentsRequested.connect(self.applyCommentActionsRequested.emit)
-        card.applySheetRequested.connect(self.applySheetPatchRequested.emit)
+        owner = (self._current_doc_key, self._active_branch_id)
+
+        def guarded(signal):
+            def apply(*args):
+                live = self.live_target() if hasattr(self, "live_target") else self._current_doc_key
+                if live and owner == (live, self._active_branch_id) and live == self._current_doc_key:
+                    signal.emit(*args)
+            return apply
+
+        card.suggestRequested.connect(guarded(self.suggestTrackChangesRequested))
+        card.insertRequested.connect(guarded(self.insertAtCursorRequested))
+        card.applyCommentsRequested.connect(guarded(self.applyCommentActionsRequested))
+        card.applySheetRequested.connect(guarded(self.applySheetPatchRequested))
         card.switchBranchRequested.connect(self._switch_branch)
         card.forkRequested.connect(self._fork_and_regenerate)
         card.deleteRequested.connect(self._delete_message)
@@ -3283,40 +3307,35 @@ class AIChatDock(QDockWidget):
         msg_images: List[str] = list(images) if images else []
         prompt_parts: List[str] = []
 
-        if self.include_doc_cb.isChecked():
-            _, doc_title, ctx_text, _ = self._read_doc_context()
-            if ctx_text:
-                header = f"[Current Document: {doc_title}]" if doc_title else "[Current Document]"
-                prompt_parts.append(f"{header}\n{ctx_text}\n[End Document]\n\n")
-
-        ref_names: List[str] = []
-        other_keys = self.get_included_other_tab_keys()
-        if other_keys and self._tab_context_provider is not None:
-            inc_comments = (
-                bool(self.include_comments_cb.isChecked())
-                if hasattr(self, "include_comments_cb")
-                else True
-            )
-            for k in other_keys:
-                res = None
-                try:
-                    try:
-                        res = self._tab_context_provider(k, inc_comments)
-                    except TypeError:
-                        res = self._tab_context_provider(k)
-                except Exception:
-                    res = None
-                if isinstance(res, tuple) and len(res) == 4:
-                    _, t_title, t_ctx, t_is_sheet = res
-                    if t_ctx:
-                        kind = "Spreadsheet" if t_is_sheet else "Document"
-                        hdr = (
-                            f"[Referenced Open Tab ({kind}): {t_title}]"
-                            if t_title
-                            else f"[Referenced Open Tab ({kind})]"
-                        )
-                        prompt_parts.append(f"{hdr}\n{t_ctx}\n[End Referenced Tab]\n\n")
-                        ref_names.append(t_title or k)
+        owner = (self._current_doc_key, self._active_branch_id)
+        refs = list(dict.fromkeys(k for k in self.get_included_other_tab_keys() if k and k != owner[0]))
+        sources = ([owner[0]] if self.include_doc_cb.isChecked() and owner[0] else []) + refs
+        limit = 0 if self.full_cb.isChecked() else 48000 // max(1, len(sources))
+        ref_names, coverage = [], []
+        try:
+            for key in sources:
+                active = key == owner[0]
+                provider = self._context_provider if active else self._tab_context_provider
+                args = () if active else (key,)
+                options = dict(query=message, revisions=self.revisions_cb.isChecked(), limit=limit)
+                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(provider).parameters.values()):
+                    options = {}
+                source, title, content, sheet = provider(*args, self.include_comments_cb.isChecked(), **options)
+                if source != key:
+                    raise RuntimeError("The selected tab changed. Please retry.")
+                role = "Only edit target" if active else "Read-only reference"
+                name = title or "Untitled"
+                kind = "Workbook" if sheet else "Document"
+                prompt_parts.append(f"[{role} {kind}: {name}]\n{content}\n[End {kind}]\n\n")
+                coverage.append(f"{name} ~{(len(content)+3)//4:,} tokens\n{content.partition(chr(10))[0]}")
+                if not active:
+                    ref_names.append(name)
+            if owner != (self._current_doc_key, self._active_branch_id):
+                raise RuntimeError("The active chat changed. Please retry.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Context unavailable", f"Message was not sent.\n{exc}")
+            self.input_edit.setPlainText(message)
+            return
 
         display_msg = message
         if attachments:
@@ -3334,6 +3353,9 @@ class AIChatDock(QDockWidget):
 
         prompt_parts.append(message)
         api_history.append({"role": "user", "content": "".join(prompt_parts)})
+        chars = len(self.settings.system_prompt or "") + sum(len(m["content"]) for m in api_history)
+        self.last_request.setText(f"Last input ~{(chars+3)//4:,} tokens")
+        self.last_request.setToolTip("Estimated text only, including history and system prompt.\n" + "\n".join(coverage))
 
         doc_key = self._current_doc_key
         branch_id = self._active_branch_id
