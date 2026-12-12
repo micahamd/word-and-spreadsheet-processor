@@ -3516,7 +3516,8 @@ class NoteProcessorWindow(QMainWindow):
         if isinstance(tab, QtSpreadsheetTab):
             doc_key = self._tab_doc_key(tab)
             title = self._tab_clean_title(tab)
-            ctx = tab.get_ai_context()
+            options.pop('revisions', None)
+            ctx = tab.get_ai_context(**options)
             return (doc_key, title, ctx, True)
 
         return (None, "", "", False)

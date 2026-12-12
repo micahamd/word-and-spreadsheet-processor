@@ -127,6 +127,18 @@ class Tools(TestCase):
                 self.assertIsInstance(get_llm_client(settings), client)
                 self.assertEqual(dialog.model_combo.currentText(), settings.get_available_models()[0])
 
+    def test_distant_reference_is_included_once(self):
+        sheet = QtSpreadsheetTab()
+        sheet.model.set_cells_batch({(r, 0): str(r) for r in range(400)})
+        sheet.model.set_cells_batch({(399, 1): "=A400+1"})
+        ctx = sheet.get_ai_context("Explain B400", limit=1200)
+        self.assertEqual(ctx.count("!B400:"), 1)
+        self.assertIn("!A400: 399", ctx)
+        self.assertIn("Partial context", ctx)
+        ref = sheet.get_ai_context(reference=True)
+        self.assertNotIn("spreadsheet-edits", ref)
+        sheet.deleteLater()
+
     def test_invalid_paste_is_atomic(self):
         self.model.apply_style_to_cells([(1, 1)], "number_range", [0, 4])
         self.model.apply_style_to_cells([(1, 1)], "bold", True)

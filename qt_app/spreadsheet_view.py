@@ -75,6 +75,7 @@ from spreadsheet_tab import (  # noqa: E402
     col_index_to_letter,
     col_letter_to_index,
     parse_cell_ref,
+    parse_range_ref,
     shift_formula_references,
 )
 
@@ -3129,18 +3130,12 @@ class QtSpreadsheetTab(QWidget):
         """Return a cached O(len(raw_cells)) character estimate of AI sheet context."""
         if self._cached_ai_ctx_chars is not None:
             return self._cached_ai_ctx_chars
-        total = 320
-        for (r, c), raw in self.engine.raw_cells.items():
-            raw_s = str(raw) if raw is not None else ""
-            val = self.engine.get_value(r, c)
-            disp = format_cell_display(val, self.engine.cell_styles.get((r, c)))
-            total += len(disp) + 4
-            if raw_s.startswith("="):
-                total += len(raw_s) + len(str(val)) + 16
+        total = 320 + sum(len(str(raw)) + 10 for ws in self._sheets
+                          for raw in ws.engine.raw_cells.values())
         self._cached_ai_ctx_chars = total
         return total
 
-    def get_ai_context(self) -> str:
+    def get_ai_context(self, query="", limit=48000, reference=False) -> str:
         """Serialize active spreadsheet cells, formulas, and selection for AI context."""
         name = os.path.basename(self.file_path) if self.file_path else "Untitled Sheet"
         lines = [f"# Spreadsheet: {name}"]
@@ -3162,108 +3157,58 @@ class QtSpreadsheetTab(QWidget):
             f"Active Selection: {sel_info['ref']} ({sel_info['kind']}, coords: {sel_info['coord_ref']})"
         )
 
-        hdr_parts: List[str] = []
-        for c in range(sel_min_c, min(sel_max_c + 1, sel_min_c + 26)):
-            v0 = self.engine.get_value(0, c)
-            if v0 not in (None, ""):
-                d0 = format_cell_display(v0, self.engine.cell_styles.get((0, c)))
-                if d0:
-                    hdr_parts.append(f"{col_index_to_letter(c)}={d0}")
-        if hdr_parts:
-            lines.append(f"Selected Column Headers: {', '.join(hdr_parts)}")
+        from core.ai_context import terms
+        import re
+        words = terms(query)
+        ranges = []
+        for address in re.findall(r"\b[A-Z]{1,3}\d+(?::[A-Z]{1,3}\d+)?\b", query.upper().replace("$", "")):
+            bounds = parse_range_ref(address if ":" in address else f"{address}:{address}")
+            if bounds:
+                ranges.append(bounds)
+        candidates = []
+        for idx, ws in enumerate(self._sheets):
+            active = idx == self._active_sheet_idx
+            engine = self.engine if active else ws.engine
+            named = ws.name.casefold() in query.casefold()
+            focus = set()
+            for (r, c), raw in engine.raw_cells.items():
+                requested = any(a <= r <= b and x <= c <= y for (a, x), (b, y) in ranges)
+                selected = active and sel_min_r <= r <= sel_max_r and sel_min_c <= c <= sel_max_c
+                if requested or selected:
+                    focus.update(engine._single_deps.get((r, c), ()))
+                score = (100 * requested + 30 * named + 20 * selected + 5 * active
+                         + 10 * (r == 0) + 4 * (c == 0) + 2 * str(raw).startswith("=")
+                         + 15 * len(words & terms(str(raw))))
+                candidates.append((-score, idx, r, c))
+            if focus:
+                candidates.extend((-45, idx, r, c) for r, c in focus if (r, c) in engine.raw_cells)
 
-        populated = list(self.engine.raw_cells.keys())
-        if not populated:
-            lines.append("[Spreadsheet is currently empty]")
-        else:
-            sel_items: List[str] = []
-            for r, c in sorted(populated):
-                if sel_min_r <= r <= sel_max_r and sel_min_c <= c <= sel_max_c:
-                    raw = self.engine.get_raw(r, c)
-                    val = self.engine.get_value(r, c)
-                    disp = format_cell_display(val, self.engine.cell_styles.get((r, c)))
-                    ref_rc = cell_to_ref(r, c)
-                    if isinstance(raw, str) and raw.startswith("="):
-                        sel_items.append(f"- {ref_rc}: `{raw}` => {disp}")
-                    else:
-                        sel_items.append(f"- {ref_rc}: {disp}")
-                    if len(sel_items) >= 120:
-                        break
-            if sel_items:
-                lines.append("")
-                lines.append("### Selected Cells:")
-                lines.extend(sel_items)
-
-            min_r, min_c, max_r, max_c = self.engine.get_bounding_box()
-            lines.append("")
-            lines.append(
-                f"Dimensions: Rows {min_r + 1} to {max_r + 1}, "
-                f"Columns {col_index_to_letter(min_c)} to {col_index_to_letter(max_c)}"
-            )
-
-            tbl_col_start = min_c
-            tbl_col_end = min(max_c, min_c + 25)
-            tbl_row_start = min_r
-            tbl_row_end = min(max_r, min_r + 199)
-
-            col_headers = ["Row"]
-            for c in range(tbl_col_start, tbl_col_end + 1):
-                col_l = col_index_to_letter(c)
-                v0 = self.engine.get_value(0, c)
-                d0 = (
-                    format_cell_display(v0, self.engine.cell_styles.get((0, c)))
-                    if v0 not in (None, "")
-                    else ""
-                )
-                if d0:
-                    d0_clean = d0.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ")[:24]
-                    col_headers.append(f"{col_l} ({d0_clean})")
-                else:
-                    col_headers.append(col_l)
-
-            lines.append("")
-            lines.append("| " + " | ".join(col_headers) + " |")
-            lines.append("| " + " | ".join(["---"] * len(col_headers)) + " |")
-
-            pop_rows = sorted(
-                {
-                    r
-                    for r, c in populated
-                    if tbl_row_start <= r <= tbl_row_end and tbl_col_start <= c <= tbl_col_end
-                }
-            )
-            for r in pop_rows:
-                row_cells = [str(r + 1)]
-                for c in range(tbl_col_start, tbl_col_end + 1):
-                    val = self.engine.get_value(r, c)
-                    disp = format_cell_display(val, self.engine.cell_styles.get((r, c)))
-                    row_cells.append(
-                        disp.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ")
-                    )
-                lines.append("| " + " | ".join(row_cells) + " |")
-
-            if (max_r - min_r + 1) > 200 or (max_c - min_c + 1) > 26:
-                lines.append(
-                    f"\n*[Table truncated to 200 rows x 26 columns; full sheet spans "
-                    f"Rows {min_r + 1}..{max_r + 1}, Columns {col_index_to_letter(min_c)}..{col_index_to_letter(max_c)}]*"
-                )
-
-            formula_lines: List[str] = []
-            total_formulas = 0
-            for r, c in sorted(populated):
-                raw = self.engine.get_raw(r, c)
-                if isinstance(raw, str) and raw.startswith("="):
-                    total_formulas += 1
-                    if len(formula_lines) < 150:
-                        val = self.engine.get_value(r, c)
-                        formula_lines.append(f"- {cell_to_ref(r, c)}: `{raw}` => {val}")
-            if formula_lines:
-                lines.append("")
-                lines.append("### Active Formulas:")
-                lines.extend(formula_lines)
-                if total_formulas > 150:
-                    lines.append(f"- ... ({total_formulas - 150} more formula(s) omitted)")
-
+        remaining = limit - sum(map(len, lines)) - (120 if reference else 800)
+        cells = {}
+        for _, idx, r, c in sorted(candidates):
+            if limit and remaining < 10:
+                break
+            if (idx, r, c) in cells:
+                continue
+            ws = self._sheets[idx]
+            engine = self.engine if idx == self._active_sheet_idx else ws.engine
+            raw = str(engine.get_raw(r, c))
+            style = engine.cell_styles.get((r, c)) or {}
+            display = format_cell_display(engine.get_value(r, c), style)
+            value = f"{raw} => {display}" if raw.startswith("=") else display
+            line = f"{ws.name}!{cell_to_ref(r, c)}: {value}"
+            for key in ("number_range", "highlight_above"):
+                if key in style:
+                    line += f" [{key}={style[key]}]"
+            if not limit or len(line) + 1 <= remaining:
+                cells[idx, r, c] = line
+                remaining -= len(line) + 1
+        count = sum(len(ws.engine.raw_cells) for ws in self._sheets)
+        lines.insert(0, f"Populated cells {len(cells)}/{count}." +
+                     (" Partial context. Flag missing evidence." if len(cells) < count else ""))
+        lines.extend(cells[k] for k in sorted(cells))
+        if reference:
+            return "\n".join(lines)
         lines.append("")
         lines.append("### Instructions for Editing or Populating the Spreadsheet:")
         lines.append("Provide updates inside a fenced `spreadsheet-edits` block using any of:")
