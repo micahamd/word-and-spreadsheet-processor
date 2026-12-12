@@ -180,7 +180,7 @@ class _RibbonGroup(QWidget):
         outer.setSpacing(2)
 
         col = QVBoxLayout()
-        col.setContentsMargins(4, 2, 4, 1)
+        col.setContentsMargins(2, 2, 2, 1)
         col.setSpacing(2)
 
         self.body = QWidget(self)
@@ -471,8 +471,8 @@ class WordRibbon(QWidget):
     def _wrap_tab_page(self, tab_parent: Optional[QWidget] = None) -> tuple[QWidget, QHBoxLayout]:
         page = QWidget(tab_parent if tab_parent is not None else self.tabs)
         layout = QHBoxLayout(page)
-        layout.setContentsMargins(6, 3, 6, 3)
-        layout.setSpacing(4)
+        layout.setContentsMargins(4, 3, 4, 3)
+        layout.setSpacing(2)
         # Preserve each tab's scroll position and keep every action reachable at small widths.
         area = QScrollArea(page.parentWidget())
         area.setObjectName("RibbonScroll")
