@@ -66,6 +66,9 @@ if __name__ == "__main__":
         bundle()
     project()
     env = dict(os.environ, PATH=str(runtime) + os.pathsep + os.environ["PATH"])
+    # Populate bytecode for the neural speech imports before launching with -B.
+    subprocess.run([python, "-E", "-s", "-c", "from reverb_tts import TTS, Voice"],
+                   cwd=out, env=env, check=True, timeout=240)
     subprocess.run([python, "-E", "-s", "-B", "tools/windows_smoke.py"],
                    cwd=out, env=env, check=True, timeout=300)
     if "--zip" in sys.argv:

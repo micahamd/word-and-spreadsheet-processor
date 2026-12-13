@@ -355,7 +355,7 @@ class DictationPropertiesQtDialog(QDialog):
         mode_row = QHBoxLayout()
         self._preset_radio = QRadioButton("Preset Speaker", grp_voice)
         self._custom_radio = QRadioButton("Custom Cloned Voice (.npz)", grp_voice)
-        self._preset_radio.toggled.connect(self._on_voice_mode_toggled)
+        self._custom_radio.toggled.connect(self._on_voice_mode_toggled)
         mode_row.addWidget(self._preset_radio)
         mode_row.addWidget(self._custom_radio)
         mode_row.addStretch(1)
@@ -367,6 +367,8 @@ class DictationPropertiesQtDialog(QDialog):
         for p in presets:
             self._preset_cb.addItem(format_preset_label(p), p)
         v_form.addRow("Preset Voice:", self._preset_cb)
+        self._preset_cb.currentIndexChanged.connect(self._on_voice_mode_toggled)
+        self._engine_group = grp_engine
 
         custom_row = QHBoxLayout()
         self._custom_cb = QComboBox(grp_voice)
@@ -707,6 +709,10 @@ class DictationPropertiesQtDialog(QDialog):
 
     def _on_voice_mode_toggled(self) -> None:
         is_custom = self._custom_radio.isChecked()
+        native = not is_custom and str(self._preset_cb.currentData()).startswith("windows:")
+        self._engine_group.setEnabled(not native)
+        for option in (self._steps_spin, self._seed_edit, self._pace_cb):
+            option.setEnabled(not native)
         self._preset_cb.setEnabled(not is_custom)
         self._custom_cb.setEnabled(is_custom and self._custom_cb.count() > 0)
 

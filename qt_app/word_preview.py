@@ -59,7 +59,8 @@ def preview(parent, write_snapshot):
                 return
             view.setDocument(pdf)
             detail = "Original Word package" if preserved else "Converted document"
-            status.setText(f"{detail} · {pdf.pageCount()} pages · Print layout without review markup")
+            pages = "1 page" if pdf.pageCount() == 1 else f"{pdf.pageCount()} pages"
+            status.setText(f"{detail} · {pages} · Print layout without review markup")
             save.setEnabled(True)
 
         process = QProcess(dialog)

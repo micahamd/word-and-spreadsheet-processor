@@ -1391,7 +1391,12 @@ class ReverbTTSManager:
                 status_cb(msg)
             return False
 
-        seg_msg = f"Segmented text ({len(chunks)} segment(s)); initiating dictation..."
+        native = self.settings.voice_type == "preset" and self.settings.voice_id.startswith("windows:")
+        if not native and len(chunks[0]) > 120:
+            first = split_into_dictation_chunks(chunks[0], max_chars_per_chunk=110)
+            if len(first) > 1:
+                chunks[:1] = [first[0], " ".join(first[1:])]
+        seg_msg = f"Preparing {len(chunks)} speech segments…"
         self._emit_status(seg_msg)
         if status_cb:
             status_cb(seg_msg)
@@ -1403,13 +1408,9 @@ class ReverbTTSManager:
             self._cancel_event = cancel_event
 
         self._set_speaking(True, tag=tag)
-        if self.settings.voice_type == "preset" and self.settings.voice_id.startswith("windows:"):
+        if native:
             return self._speak_windows(chunks, self.settings.voice_id[8:], self.settings.speed,
                                        cancel_event, status_cb, on_complete)
-        if len(chunks[0]) > 120:
-            first = split_into_dictation_chunks(chunks[0], max_chars_per_chunk=110)
-            if len(first) > 1:
-                chunks[:1] = [first[0], " ".join(first[1:])]
         audio_queue: "queue.Queue[Optional[Tuple[Any, ...]]]" = queue.Queue(maxsize=2)
         consumer_done = threading.Event()
 
@@ -1498,7 +1499,7 @@ class ReverbTTSManager:
                             status_cb(end_msg)
                 if on_complete:
                     try:
-                        on_complete(cancelled)
+                        on_complete(cancelled or errored)
                     except Exception:
                         pass
 
