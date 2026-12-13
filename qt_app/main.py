@@ -611,6 +611,8 @@ class NoteProcessorWindow(QMainWindow):
         act_pdf = QAction("Export &PDF...", self)
         act_pdf.triggered.connect(self.export_pdf)
         file_menu.addAction(act_pdf)
+        if sys.platform == "win32":
+            file_menu.addAction("Microsoft Word Print Preview…", self.word_preview)
 
         act_html = QAction("Export &HTML...", self)
         act_html.triggered.connect(self.export_html)
@@ -1544,6 +1546,29 @@ class NoteProcessorWindow(QMainWindow):
         is_md = out_ext in (".md", ".markdown", ".txt")
         return self._write_word_tab_to_path(doc, out_path, is_markdown=is_md)
 
+    def _serialize_word(self, tab, payload, path):
+        if (tab.docx_baseline and tab.saved_stamp and file_stamp(tab.file_path) == tab.saved_stamp
+                and preserve_docx_text(tab.file_path, tab.docx_baseline, payload, path)):
+            return True
+        payload["theme_accent"] = self._active_accent()
+        if not prosemirror_to_docx(payload, path):
+            raise OSError("Word conversion failed.")
+        return False
+
+    def word_preview(self):
+        tab = self._current_word_tab()
+        if not tab:
+            return
+        if tab.source_editor.document().isModified():
+            QMessageBox.warning(self, "Unapplied Markdown", "Apply your Markdown changes before previewing.")
+            return
+        try:
+            from qt_app.word_preview import preview
+            payload = tab.get_payload_sync(strict=True)
+            preview(self, lambda path: self._serialize_word(tab, payload, path))
+        except Exception as exc:
+            QMessageBox.warning(self, "Word preview unavailable", str(exc))
+
     def _write_word_tab_to_path(
         self,
         tab: WordDocumentTab,
@@ -1573,16 +1598,13 @@ class NoteProcessorWindow(QMainWindow):
                         fh.write(md_text)
                 save_atomic(out_path, write_text, tab.protected_paths)
             else:
-                payload["theme_accent"] = self._active_accent()
                 preserved = False
                 def write_docx(path):
                     nonlocal preserved
-                    if tab.docx_baseline and file_stamp(tab.file_path) == tab.saved_stamp and tab.saved_stamp:
-                        preserved = preserve_docx_text(tab.file_path, tab.docx_baseline, payload, path)
-                    return preserved or prosemirror_to_docx(payload, path)
+                    preserved = self._serialize_word(tab, payload, path)
                 save_atomic(out_path, write_docx, tab.protected_paths)
             tab.saved_stamp = file_stamp(out_path)
-            tab.docx_baseline = payload if not is_markdown and preserved else None
+            tab.docx_baseline = payload if not is_markdown else None
         except Exception as exc:
             self.set_process_activity("export", False, "")
             if not self._headless:
@@ -1603,7 +1625,10 @@ class NoteProcessorWindow(QMainWindow):
         if old_key != out_path and hasattr(self.ai_dock, "migrate_document_key"):
             self.ai_dock.migrate_document_key(old_key, out_path)
         self.ai_dock.on_active_document_changed(out_path, is_spreadsheet=False)
-        self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
+        if not is_markdown and not preserved and old_key.lower().endswith(".docx"):
+            self.statusBar().showMessage("Saved via conversion. Check complex layouts in Word Print Preview.", 9000)
+        else:
+            self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
         return True
 
     def _save_spreadsheet_as(self, tab: QtSpreadsheetTab, default_ext: str = ".xlsx") -> bool:
@@ -2620,6 +2645,8 @@ class NoteProcessorWindow(QMainWindow):
             CommandEntry("file.save_md", "Save As Markdown (.md)...", "File", "", lambda: self.save_file_as(".md"), "export markdown"),
             CommandEntry("file.publish", "Publish Book or Reading Page", "File", "", self.publish_book, "epub html contents"),
             CommandEntry("file.export_pdf", "Export PDF...", "File", "", self.export_pdf, "print pdf"),
+            *([CommandEntry("file.word_preview", "Microsoft Word Print Preview", "File", "",
+                            self.word_preview, "word pdf layout")] if sys.platform == "win32" else []),
             # Edit
             CommandEntry("edit.undo", "Undo", "Edit", "Ctrl+Z", lambda: self._handle_command("undo", None), "revert"),
             CommandEntry("edit.redo", "Redo", "Edit", "Ctrl+Y", lambda: self._handle_command("redo", None), "repeat"),

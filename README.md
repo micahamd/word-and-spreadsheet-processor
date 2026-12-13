@@ -8,6 +8,12 @@ MarkItDown Word & Spreadsheet Processor brings a Word-style document editor, an 
 
 Launch `NoteProcessor.exe` from the extracted NoteProcessor folder. Keep the runtime and assets beside it. This is an unsigned personal build. Provider accounts, command-line clients such as Codex, local model servers and the initial Reverb model download remain external. No personal configuration or voices are part of the package.
 
+### Word preview and read aloud
+
+Use **File → Microsoft Word Print Preview** to render the current document with installed desktop Word and save the displayed pages as PDF. This uses a temporary DOCX snapshot. The editable page view uses the application's own layout engine. The preview shows the printable text without review markup. Complex edits can trigger conversion, so check the preview before replacing important documents.
+
+In **Dictation Properties**, select a Windows voice under **Preset Voice** for immediate playback using the installed speech engine. Reverb presets and cloned voices use the neural model. Cached weights, decoder and voice files can run offline. The first neural reading includes model loading. Read Document on a spreadsheet reads values from the active sheet in row order.
+
 ### AI context
 
 Select reference documents or workbooks under **Other Tabs** and refer to them by their displayed names. The tab owning the chat is the edit target. Review proposed changes before applying. **Include Comments** sends threads and inline anchors. **Tracked changes** also sends deleted text and revision metadata. Chat history can contain previously shared content, so disable history when a new request must exclude it.

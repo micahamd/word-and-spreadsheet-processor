@@ -27,6 +27,9 @@ def project():
             target = out / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(name, target)
+    sys.path.insert(0, str(root))
+    from qt_app.word_preview import compile_helper
+    compile_helper(out / "qt_app/WordPreview.exe")
     shutil.copytree("build/pdf/runtime", runtime / "pdf", dirs_exist_ok=True)
     (runtime / "pdf/fonts.conf").write_text(
         '<fontconfig><dir>WINDOWSFONTDIR</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>')

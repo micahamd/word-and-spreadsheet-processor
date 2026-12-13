@@ -3721,50 +3721,171 @@ def _populate_blocks(
     _close_open_comments(comment_ctx)
 
 
+def _word_paragraph(element, previous, current, counter, comments):
+    from docx.text.paragraph import Paragraph
+    if element.tag != _wtag("p") or current["type"] not in ("paragraph", "heading"):
+        return False
+    if previous and previous["type"] != current["type"]:
+        return False
+    old = (previous or {}).get("content", [])
+    new = current.get("content", [])
+    attrs = current.get("attrs") or {}
+    prior = (previous or {}).get("attrs") or {}
+    paragraph = Paragraph(element, None)
+    if prior != attrs:
+        changed = {k for k in prior.keys() | attrs.keys() if prior.get(k) != attrs.get(k)}
+        if previous and changed - {"textAlign", "spaceBefore", "spaceAfter", "lineHeight",
+                                   "leftIndent", "firstLineIndent", "tabStops"}:
+            return False
+        fmt = paragraph.paragraph_format
+        for key, attr in (("textAlign", "alignment"), ("spaceBefore", "space_before"),
+                          ("spaceAfter", "space_after"), ("lineHeight", "line_spacing"),
+                          ("leftIndent", "left_indent"), ("firstLineIndent", "first_line_indent")):
+            if key in changed:
+                setattr(fmt, attr, None)
+        if "tabStops" in changed:
+            fmt.tab_stops.clear_all()
+        _apply_paragraph_attrs(paragraph, {k: attrs.get(k) for k in changed})
+    if old == new:
+        return True
+
+    # Keep the original runs, including invisible Word properties, wherever possible.
+    texts = element.findall("./" + _wtag("r") + "/" + _wtag("t"))
+    if len(texts) == len(old) == len(new) and all(
+        a["type"] == "text" and xml.text == a["text"] and b.get("text")
+        and dict(a, text=b["text"]) == b for xml, a, b in zip(texts, old, new)
+    ):
+        for xml, b in zip(texts, new):
+            xml.text = b["text"]
+            xml.set(qn("xml:space"), "preserve")
+        return True
+
+    # Rebuild only plain text runs. Do not erase fields, drawings, bookmarks or hidden anchors.
+    allowed = {_wtag(k) for k in ("r", "rPr", "t", "delText", "ins", "del", "tab", "br")}
+    for child in element:
+        if child.tag == _wtag("pPr"):
+            continue
+        if any(n.tag not in allowed and n.getparent().tag != _wtag("rPr")
+               for n in child.iter()):
+            return False
+    if any(n["type"] not in ("text", "hardBreak") or
+           any(m["type"] == "link" or (m["type"] == "comment" and not comments)
+               for m in n.get("marks", [])) for n in new):
+        return False
+    if "".join(t.text or "" for t in element.iter() if t.tag in (_wtag("t"), _wtag("delText"))) != "".join(
+            n.get("text", "") for n in old):
+        return False
+    paragraph.clear()
+    _render_inline_nodes(paragraph, new, comments, counter, 6.5)
+    _close_open_comments(comments, paragraph)
+    return True
+
+
+def _patch_word_block(element, old, new, counter, comments):
+    if old == new:
+        return True
+    if element.tag == _wtag("p"):
+        return _word_paragraph(element, old, new, counter, comments)
+    children = {"table": ("tbl", "tr"), "tableRow": ("tr", "tc"),
+                "tableCell": ("tc", "p"), "tableHeader": ("tc", "p")}
+    if old["type"] not in children or dict(old, content=new.get("content")) != new:
+        return False
+    parent, child = children[old["type"]]
+    nodes = element.findall(_wtag(child))
+    left, right = old.get("content", []), new.get("content", [])
+    return (element.tag == _wtag(parent) and len(nodes) == len(left) == len(right)
+            and all(_patch_word_block(el, a, b, counter, comments)
+                    for el, a, b in zip(nodes, left, right)))
+
+
 def preserve_docx_text(source, before, after, output_path):
-    """Patch only unambiguous text runs. Decline structural, review or style changes."""
+    """Edit mapped blocks inside the original package and decline ambiguous conversions."""
+    import shutil
+    from docx.oxml import parse_xml
     if not source or not before or not str(source).lower().endswith(".docx"):
         return False
-    if any(before.get(k) != after.get(k) for k in ("page_setup", "comments")):
+    if before.get("page_setup") != after.get("page_setup"):
         return False
     old = before["doc"].get("content", [])
     new = after["doc"].get("content", [])
-    if len(old) != len(new):
-        return False
-    if old == new:
-        import shutil
+    review_changed = before.get("comments", []) != after.get("comments", [])
+    if old == new and not review_changed:
         shutil.copyfile(source, output_path)
         return True
+
     with zipfile.ZipFile(source) as original:
-        if any(n.startswith("_xmlsignatures/") for n in original.namelist()):
+        names = set(original.namelist())
+        if any(n.startswith("_xmlsignatures/") for n in names):
             return False
-        root = etree.fromstring(original.read("word/document.xml"),
-                                etree.XMLParser(resolve_entities=False, no_network=True))
-        blocks = [el for el in root.find(_wtag("body")) if el.tag != _wtag("sectPr")]
-        if len(blocks) != len(old):
+        root = parse_xml(original.read("word/document.xml"))
+        body = root.find(_wtag("body"))
+        blocks = [el for el in body if el.tag != _wtag("sectPr")]
+        if len(blocks) != len(old) and old != new:
             return False
-        for element, previous, current in zip(blocks, old, new):
-            if previous == current:
-                continue
-            if element.tag != _wtag("p") or previous["type"] not in ("heading", "paragraph"):
+        counter = [1 + max((int(el.get(_wtag("id"))) for el in root.iter()
+                            if el.get(_wtag("id"), "").isdigit()), default=0)]
+        comments = None
+        if review_changed:
+            comments = comments_manager.prepare_docx_comment_context(after.get("comments", []))
+            if not comments["records"]:
                 return False
-            texts = element.findall("./" + _wtag("r") + "/" + _wtag("t"))
-            parts = previous.get("content", [])
-            if len(parts) != len(texts) or not parts or len(current.get("content", [])) != len(parts):
+            mapping = _build_cid_to_thread_id(original, names, etree.XMLParser(resolve_entities=False), root)
+            seen = set()
+            for tag in ("commentRangeStart", "commentRangeEnd", "commentReference"):
+                for marker in list(root.iter(_wtag(tag))):
+                    thread = mapping.get(marker.get(_wtag("id")))
+                    ids = comments["id_map"].get(thread)
+                    if not ids:
+                        return False
+                    parent = marker.getparent()
+                    if (tag, thread) not in seen:
+                        seen.add((tag, thread))
+                        for cid in ids:
+                            clone = copy.deepcopy(marker)
+                            clone.set(_wtag("id"), cid)
+                            marker.addprevious(clone)
+                        if tag == "commentReference":
+                            comments["anchored"].add(thread)
+                    parent.remove(marker)
+
+        if old != new:
+            # Match the common ends before considering a contiguous insertion or removal.
+            start = 0
+            while start < min(len(old), len(new)) and old[start] == new[start]:
+                start += 1
+            end = 0
+            while end < min(len(old), len(new)) - start and old[-1-end] == new[-1-end]:
+                end += 1
+            left, right = old[start:len(old)-end], new[start:len(new)-end]
+            if len(left) == len(right):
+                for el, a, b in zip(blocks[start:], left, right):
+                    if not _patch_word_block(el, a, b, counter, comments):
+                        return False
+            elif not left:
+                for offset, node in enumerate(right):
+                    el = OxmlElement("w:p")
+                    if node["type"] != "paragraph" or not _word_paragraph(el, None, node, counter, comments):
+                        return False
+                    body.insert(start + offset, el)
+            elif not right:
+                for el, node in zip(blocks[start:], left):
+                    if (node["type"] != "paragraph" or el.tag != _wtag("p")
+                        or el.find(".//" + _wtag("sectPr")) is not None
+                        or any(child.tag not in (_wtag("r"), _wtag("pPr")) for child in el)
+                        or any(child.tag not in (_wtag("t"), _wtag("rPr"))
+                               for run in el.findall(_wtag("r")) for child in run)):
+                        return False
+                    body.remove(el)
+            else:
                 return False
-            expected = copy.deepcopy(previous)
-            for xml, part, updated in zip(texts, expected["content"], current["content"]):
-                if part["type"] != "text" or xml.text != part["text"] or not updated.get("text"):
-                    return False
-                if part["text"] != updated["text"]:
-                    part["text"] = xml.text = updated["text"]
-                    xml.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-            if expected != current:
-                return False
+        if comments and set(comments["id_map"]) != comments["anchored"]:
+            return False
         data = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
         with zipfile.ZipFile(output_path, "w") as target:
             for info in original.infolist():
                 target.writestr(copy.copy(info), data if info.filename == "word/document.xml" else original.read(info))
+    if comments:
+        comments_manager.inject_docx_comments_parts(output_path, comments["records"])
     return True
 
 

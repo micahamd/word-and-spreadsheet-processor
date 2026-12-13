@@ -69,7 +69,46 @@ class OfficeTests(unittest.TestCase):
         with ZipFile(out) as archive:
             self.assertEqual(archive.read("customXml/untouched.xml"), b"<test/>")
         node["marks"] = [{"type":"bold"}]
+        self.assertTrue(preserve_docx_text(source, before, after, out))
+        self.assertTrue(Document(out).paragraphs[0].runs[0].bold)
+        after["doc"]["content"].append({"type":"paragraph"})
         self.assertFalse(preserve_docx_text(source, before, after, out))
+
+    def test_word_package_review_and_tables(self):
+        from core.docx_ast import preserve_docx_text
+        import copy
+        doc = Document()
+        doc.sections[0].header.paragraphs[0].text = "Confidential"
+        doc.add_paragraph("Draft", style="Subtitle")
+        doc.add_table(1, 1).cell(0, 0).text = "Quantity"
+        path = self.root / "original.docx"
+        doc.save(path)
+        for i in range(4):
+            before = docx_to_prosemirror(str(path))
+            after = copy.deepcopy(before)
+            blocks = after["doc"]["content"]
+            if i == 0:
+                blocks[1]["content"][0]["content"][0]["content"][0]["content"][0]["text"] = "Price"
+                blocks[0]["content"][0]["marks"] = [{"type":"comment","attrs":{"commentId":"c1"}}]
+                after["comments"] = [{"id":"c1","text":"Review this","author":"Sam"}]
+            elif i == 1:
+                after["comments"][0]["replies"].append({"id":"r1","text":"Confirmed","author":"Lee"})
+                after["comments"][0]["resolved"] = True
+            elif i == 2:
+                blocks.insert(1, {"type":"paragraph","content":[{"type":"text","text":"New line"}]})
+            else:
+                blocks[1]["content"][0]["marks"] = [{"type":"insertion","attrs":{"author":"Lee"}}]
+            out = self.root / f"edit{i}.docx"
+            self.assertTrue(preserve_docx_text(path, before, after, out), i)
+            path = out
+        result = Document(path)
+        self.assertEqual(result.sections[0].header.paragraphs[0].text, "Confidential")
+        self.assertEqual(result.paragraphs[0].style.name, "Subtitle")
+        self.assertEqual(result.tables[0].cell(0, 0).text, "Price")
+        final = docx_to_prosemirror(str(path))
+        self.assertTrue(final["comments"][0]["resolved"])
+        self.assertEqual(final["comments"][0]["replies"][0]["text"], "Confirmed")
+        self.assertIn("insertion", str(final["doc"]))
 
     def test_docx_roundtrip(self):
         original = self.root / "source.docx"
