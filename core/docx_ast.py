@@ -2336,6 +2336,8 @@ def _configure_docx_section(
 
     section.page_width = Inches(eff_w)
     section.page_height = Inches(eff_h)
+    section.header_distance = Inches(min(0.3, margin('top') * 0.35))
+    section.footer_distance = Inches(min(0.3, margin('bottom') * 0.35))
     section.top_margin = Inches(margin('top'))
     section.bottom_margin = Inches(margin('bottom'))
     section.left_margin = Inches(left_in)
@@ -2416,26 +2418,23 @@ def _apply_header_footer(section, page_setup: dict):
     if header_text:
         hp = section.header.paragraphs[0]
         hp.text = header_text
-        hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        hp.alignment = WD_ALIGN_PARAGRAPH.LEFT
 
     if footer_text or show_page_nums:
         fp = section.footer.paragraphs[0]
-        fp.text = ''
-        if footer_text and show_page_nums:
-            fp.add_run(f'{footer_text}   |   Page ')
+        fp.text = footer_text
+        fp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        if show_page_nums:
+            # A right alignment tab follows the current section margin, including landscape pages.
+            tab = OxmlElement('w:ptab')
+            tab.set(qn('w:alignment'), 'right')
+            tab.set(qn('w:relativeTo'), 'margin')
+            tab.set(qn('w:leader'), 'none')
+            fp.add_run()._r.append(tab)
+            fp.add_run(' Page ')
             _append_ooxml_field(fp, 'PAGE')
             fp.add_run(' of ')
             _append_ooxml_field(fp, 'NUMPAGES')
-            fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        elif footer_text:
-            fp.add_run(footer_text)
-            fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        else:
-            fp.add_run('Page ')
-            _append_ooxml_field(fp, 'PAGE')
-            fp.add_run(' of ')
-            _append_ooxml_field(fp, 'NUMPAGES')
-            fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
 
 def _parse_rgb_color(hex_str: Optional[str]):
@@ -3913,9 +3912,35 @@ def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
     usable_width_in = _configure_docx_section(doc.sections[0], page_setup, apply_title_pg=True)
     _apply_header_footer(doc.sections[0], page_setup)
 
-    normal_style = doc.styles['Normal']
-    normal_style.font.name = 'Calibri'
-    normal_style.font.size = Pt(11)
+    family = str(payload.get("visual_font") or "Calibri")
+    size = float(payload.get("visual_font_size") or 11)
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = family
+    normal_style.font.size = Pt(size)
+    # Calibri single spacing includes font leading. Match the editor's 1.5 em baseline.
+    normal_style.paragraph_format.line_spacing = 1.23
+    normal_style.paragraph_format.space_before = Pt(0)
+    normal_style.paragraph_format.space_after = Pt(8)
+    for level, points in enumerate((20, 15.5, 13, 11.5, 11, 11), 1):
+        style = doc.styles[f"Heading {level}"]
+        style.font.name = family
+        fonts = style.element.rPr.rFonts
+        for attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
+            fonts.attrib.pop(qn("w:" + attr), None)
+        style.font.size = Pt(points)
+        style.font.bold = True
+        style.font.italic = False
+        style.font.color.rgb = RGBColor.from_string("000000")
+        style.paragraph_format.line_spacing = 1.04
+        style.paragraph_format.space_before = Pt(14)
+        style.paragraph_format.space_after = Pt(6)
+    for name in ("Header", "Footer"):
+        style = doc.styles[name]
+        style.font.name = "Calibri"
+        style.font.size = Pt(9.5)
+        style.font.color.rgb = RGBColor.from_string("475569")
+        style.paragraph_format.space_after = Pt(0)
+        style.paragraph_format.line_spacing = 1.0
 
     comment_ctx = comments_manager.prepare_docx_comment_context(comments) if comments else None
     tc_counter = [1]

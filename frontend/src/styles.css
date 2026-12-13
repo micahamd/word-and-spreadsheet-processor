@@ -138,7 +138,7 @@ body {
   background: var(--page-bg);
   color: var(--page-fg);
   box-shadow: var(--page-shadow);
-  border: 1px solid var(--desk-border);
+  outline: 1px solid var(--desk-border);
   border-radius: 2px;
   display: flex;
   flex-direction: column;
@@ -356,6 +356,9 @@ body {
 }
 .ProseMirror h4 {
   font-size: 11.5pt;
+}
+.ProseMirror h5, .ProseMirror h6 {
+  font-size: 11pt;
 }
 
 .ProseMirror a {
@@ -1375,13 +1378,13 @@ body[data-theme='dark'] .sheet-break-band {
 
 #page-sheet[data-columns='2'] .ProseMirror {
   column-count: 2;
-  column-gap: 28px;
+  column-gap: 0.5in;
   column-rule: 1px dashed var(--border-subtle);
 }
 
 #page-sheet[data-columns='3'] .ProseMirror {
   column-count: 3;
-  column-gap: 22px;
+  column-gap: 0.5in;
   column-rule: 1px dashed var(--border-subtle);
 }
 
@@ -1392,13 +1395,13 @@ body[data-theme='dark'] .sheet-break-band {
 
 .ProseMirror [data-sec-cols='2'] {
   column-count: 2;
-  column-gap: 28px;
+  column-gap: 0.5in;
   column-rule: 1px dashed var(--border-subtle);
 }
 
 .ProseMirror [data-sec-cols='3'] {
   column-count: 3;
-  column-gap: 22px;
+  column-gap: 0.5in;
   column-rule: 1px dashed var(--border-subtle);
 }
 
@@ -1705,7 +1708,10 @@ body[data-theme='dark'] .sheet-break-band {
     display: block !important;
   }
 
-  #page-zoom-wrapper {
+  #page-zoom-wrapper, #page-sheet, #editor {
+    min-width: 0 !important;
+    min-height: 0 !important;
+    outline: none !important;
     display: block !important;
   }
 
@@ -1722,10 +1728,30 @@ body[data-theme='dark'] .sheet-break-band {
     padding: 0 !important;
   }
 
+  .ProseMirror {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .ProseMirror :is(h1,h2,h3,h4,h5,h6) {
+    break-after: avoid;
+  }
+
+  .ProseMirror tr, .ProseMirror > p {
+    break-inside: avoid;
+  }
+
+  .ProseMirror .comment-anchor, .ProseMirror .comment-anchor.resolved {
+    background: transparent !important;
+    border: none !important;
+    text-decoration: none !important;
+  }
+
   .shape-block-wrapper {
     color: #000000 !important;
   }
 
+  .ProseMirror p.is-editor-empty:first-child::before,
   #horizontal-ruler,
   #spellcheck-popover,
   #page-header-strip,

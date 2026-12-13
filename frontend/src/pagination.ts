@@ -245,9 +245,9 @@ function measureAndUpdate(view: EditorView): void {
     const domNode = view.nodeDOM(offset);
     let blockH = 0;
     if (typeName !== 'pageBreak' && typeName !== 'sectionBreak' && domNode instanceof HTMLElement) {
-      const style = domNode.style;
-      const mt = style.marginTop ? parseFloat(style.marginTop) || 0 : parseFloat(window.getComputedStyle(domNode).marginTop || '0') || 0;
-      const mb = style.marginBottom ? parseFloat(style.marginBottom) || 0 : parseFloat(window.getComputedStyle(domNode).marginBottom || '0') || 0;
+      const style = window.getComputedStyle(domNode);
+      const mt = parseFloat(style.marginTop) || 0;
+      const mb = parseFloat(style.marginBottom) || 0;
       blockH = domNode.offsetHeight + mt + mb;
     }
     measuredBlocks.push({ node, offset, domNode, blockH });
@@ -257,6 +257,7 @@ function measureAndUpdate(view: EditorView): void {
     domNode: Node | null;
     headerText: string;
     effectiveFooter: string;
+    fillerPx: number;
     pageNum: number;
     showBreakPageNum: boolean;
   }> = [];
@@ -272,6 +273,7 @@ function measureAndUpdate(view: EditorView): void {
         domNode,
         headerText,
         effectiveFooter,
+        fillerPx: currentViewMode === "print" && activeColumns === 1 ? Math.max(0, bodyHeight - acc) : 0,
         pageNum,
         showBreakPageNum,
       });
@@ -297,7 +299,7 @@ function measureAndUpdate(view: EditorView): void {
       continue;
     }
 
-    if (activeColumns > 1 || activeOrientation !== baseOrientation || baseColumns > 1) {
+    if (activeColumns !== baseColumns || activeOrientation !== baseOrientation) {
       secSlices.push({
         from: offset,
         to: offset + node.nodeSize,
@@ -342,6 +344,10 @@ function measureAndUpdate(view: EditorView): void {
 
   // Phase 2 (DOM writes after all reads): update explicit break labels.
   for (const upd of explicitUpdates) {
+    if (upd.domNode instanceof HTMLElement) {
+      const space = Math.round(upd.fillerPx) + "px";
+      if (upd.domNode.style.paddingTop !== space) upd.domNode.style.paddingTop = space;
+    }
     updateExplicitBreakDOM(
       upd.domNode,
       upd.headerText,
@@ -394,7 +400,7 @@ function measureAndUpdate(view: EditorView): void {
   );
   const nodeDecos = secSlices.map((s) =>
     Decoration.node(s.from, s.to, {
-      'data-sec-cols': String(s.cols),
+      ...(s.cols !== baseColumns ? { 'data-sec-cols': String(s.cols) } : {}),
       'data-sec-orient': s.orient,
     })
   );

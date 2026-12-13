@@ -23,13 +23,16 @@ def project():
     for name in paths:
         if (name.startswith(("core/", "qt_app/")) or
                 ("/" not in name and name.endswith(".py") and not name.startswith("test_")) or
-                name in ("README.md", "requirements.txt", "tools/windows_smoke.py")):
+                name in ("README.md", "requirements.txt", "tools/windows_smoke.py", "tools/print_check.py")):
             target = out / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(name, target)
-    sys.path.insert(0, str(root))
-    from qt_app.word_preview import compile_helper
-    compile_helper(out / "qt_app/WordPreview.exe")
+    # Remove superseded preview files from older portable builds on refresh.
+    for obsolete in ("WordPreview.cs", "WordPreview.exe", "word_preview.py"):
+        (out / "qt_app" / obsolete).unlink(missing_ok=True)
+    for asset in (out / "qt_app/assets/editor/assets").glob("index-*"):
+        if asset.is_file() and not (root / asset.relative_to(out)).exists():
+            asset.unlink()
     shutil.copytree("build/pdf/runtime", runtime / "pdf", dirs_exist_ok=True)
     (runtime / "pdf/fonts.conf").write_text(
         '<fontconfig><dir>WINDOWSFONTDIR</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>')
@@ -71,5 +74,7 @@ if __name__ == "__main__":
                    cwd=out, env=env, check=True, timeout=240)
     subprocess.run([python, "-E", "-s", "-B", "tools/windows_smoke.py"],
                    cwd=out, env=env, check=True, timeout=300)
+    subprocess.run([python, "-E", "-s", "-B", "tools/print_check.py"],
+                   cwd=out, env=env, check=True, timeout=150)
     if "--zip" in sys.argv:
         archive()

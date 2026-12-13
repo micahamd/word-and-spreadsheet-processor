@@ -10,9 +10,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import pymupdf as fitz
 
 
-# Muted slate (#475569) for headers/footers and light slate (#cbd5e1) for hairline rule
+# Muted slate (#475569) for headers and footers
 _HEADER_FOOTER_COLOR: Tuple[float, float, float] = (0x47 / 255.0, 0x55 / 255.0, 0x69 / 255.0)
-_HAIRLINE_COLOR: Tuple[float, float, float] = (0xCB / 255.0, 0xD5 / 255.0, 0xE1 / 255.0)
 
 _MARGIN_PRESET_PT: Dict[str, float] = {
     "narrow": 36.0,
@@ -23,10 +22,10 @@ _MARGIN_PRESET_PT: Dict[str, float] = {
 
 _DEFAULT_MARGIN_PT = 54.0
 _FONT_NAME = "helv"
-_FONT_SIZE = 9.0
+_FONT_SIZE = 9.5
 _UNICODE_FONT_CANDIDATES = (
-    r"C:\Windows\Fonts\segoeui.ttf",
     r"C:\Windows\Fonts\calibri.ttf",
+    r"C:\Windows\Fonts\segoeui.ttf",
     r"C:\Windows\Fonts\arial.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -164,25 +163,22 @@ def stamp_pdf_headers_footers(
             left_pt, right_pt = _resolve_horizontal_margins(setup, page_w)
             avail_w = max(0.0, page_w - left_pt - right_pt)
 
+            preset = _MARGIN_PRESET_PT.get(str(setup.get("margin", "Normal")).lower(), 72.0)
+            top = float(setup.get("margin_top_in") or preset / 72) * 72
+            bottom = float(setup.get("margin_bottom_in") or preset / 72) * 72
             if header_text and page_h > 60.0:
                 fitted_hdr = _fit_text(header_text, avail_w, fontname=fontname, font_obj=font_obj)
                 if fitted_hdr:
                     page.insert_text(
-                        fitz.Point(left_pt, 28.0),
+                        fitz.Point(left_pt, min(30.7, top * 0.5 + 3)),
                         fitted_hdr,
                         fontsize=_FONT_SIZE,
                         color=_HEADER_FOOTER_COLOR,
                         **text_font_kw,
                     )
-                    page.draw_line(
-                        fitz.Point(left_pt, 33.0),
-                        fitz.Point(page_w - right_pt, 33.0),
-                        color=_HAIRLINE_COLOR,
-                        width=0.5,
-                    )
 
             if (footer_text or show_page_numbers) and page_h > 60.0:
-                footer_y = page_h - 24.0
+                footer_y = page_h - min(24.0, bottom * 0.5 - 2)
                 footer_max_w = avail_w
 
                 if show_page_numbers:

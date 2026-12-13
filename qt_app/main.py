@@ -611,8 +611,8 @@ class NoteProcessorWindow(QMainWindow):
         act_pdf = QAction("Export &PDF...", self)
         act_pdf.triggered.connect(self.export_pdf)
         file_menu.addAction(act_pdf)
-        if sys.platform == "win32":
-            file_menu.addAction("Microsoft Word Print Preview…", self.word_preview)
+        self.preview_action = file_menu.addAction("Print Pre&view…", self.print_preview)
+        self.preview_action.setShortcut(QKeySequence("Ctrl+P"))
 
         act_html = QAction("Export &HTML...", self)
         act_html.triggered.connect(self.export_html)
@@ -1551,23 +1551,22 @@ class NoteProcessorWindow(QMainWindow):
                 and preserve_docx_text(tab.file_path, tab.docx_baseline, payload, path)):
             return True
         payload["theme_accent"] = self._active_accent()
+        payload["visual_font"] = self.settings.get("visual_font", "Calibri")
+        payload["visual_font_size"] = self.settings.get("visual_font_size", 11)
         if not prosemirror_to_docx(payload, path):
             raise OSError("Word conversion failed.")
         return False
 
-    def word_preview(self):
+    def print_preview(self):
         tab = self._current_word_tab()
         if not tab:
+            QMessageBox.information(self, "Print Preview", "Open a document to preview its pages.")
             return
         if tab.source_editor.document().isModified():
             QMessageBox.warning(self, "Unapplied Markdown", "Apply your Markdown changes before previewing.")
             return
-        try:
-            from qt_app.word_preview import preview
-            payload = tab.get_payload_sync(strict=True)
-            preview(self, lambda path: self._serialize_word(tab, payload, path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Word preview unavailable", str(exc))
+        from qt_app.print_preview import preview
+        preview(self, tab)
 
     def _write_word_tab_to_path(
         self,
@@ -1626,7 +1625,7 @@ class NoteProcessorWindow(QMainWindow):
             self.ai_dock.migrate_document_key(old_key, out_path)
         self.ai_dock.on_active_document_changed(out_path, is_spreadsheet=False)
         if not is_markdown and not preserved and old_key.lower().endswith(".docx"):
-            self.statusBar().showMessage("Saved via conversion. Check complex layouts in Word Print Preview.", 9000)
+            self.statusBar().showMessage("Saved via conversion. Check complex layouts in the saved DOCX.", 9000)
         else:
             self.statusBar().showMessage(f"Saved {os.path.basename(out_path)}", 4000)
         return True
@@ -1705,6 +1704,9 @@ class NoteProcessorWindow(QMainWindow):
             QMessageBox.information(self, "Export PDF", "Open or select a Word document tab to export PDF.")
             return
 
+        if doc.source_editor.document().isModified():
+            QMessageBox.warning(self, "Unapplied Markdown", "Apply your Markdown changes before exporting.")
+            return
         base_hint = doc.file_path or doc.source_file_path
         initial = (
             os.path.splitext(base_hint)[0] + ".pdf"
@@ -2645,8 +2647,8 @@ class NoteProcessorWindow(QMainWindow):
             CommandEntry("file.save_md", "Save As Markdown (.md)...", "File", "", lambda: self.save_file_as(".md"), "export markdown"),
             CommandEntry("file.publish", "Publish Book or Reading Page", "File", "", self.publish_book, "epub html contents"),
             CommandEntry("file.export_pdf", "Export PDF...", "File", "", self.export_pdf, "print pdf"),
-            *([CommandEntry("file.word_preview", "Microsoft Word Print Preview", "File", "",
-                            self.word_preview, "word pdf layout")] if sys.platform == "win32" else []),
+            CommandEntry("file.print_preview", "Print Preview", "File", "Ctrl+P",
+                         self.print_preview, "print pdf layout"),
             # Edit
             CommandEntry("edit.undo", "Undo", "Edit", "Ctrl+Z", lambda: self._handle_command("undo", None), "revert"),
             CommandEntry("edit.redo", "Redo", "Edit", "Ctrl+Y", lambda: self._handle_command("redo", None), "repeat"),
@@ -4266,6 +4268,7 @@ class NoteProcessorWindow(QMainWindow):
             "Ctrl+Shift+S: Save As\n"
             "Ctrl+W: Close Tab\n"
             "Ctrl+F: Find & Replace\n"
+            "Ctrl+P: Print Preview\n"
             "Ctrl+K / Ctrl+Shift+P: Command Palette\n"
             "Ctrl+B / I / U: Bold / Italic / Underline\n"
             "Ctrl+Z / Y: Undo / Redo\n"

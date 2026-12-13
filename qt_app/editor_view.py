@@ -63,7 +63,7 @@ from PySide6.QtWidgets import (
 
 from core.docx_ast import DEFAULT_PAGE_SETUP, MARGIN_INCHES, PAGE_DIMENSIONS
 from core.markdown_ast import markdown_to_prosemirror, prosemirror_to_markdown
-from core.pdf_export import merge_section_pdfs, stamp_pdf_headers_footers
+from core.pdf_export import merge_section_pdfs
 from core.spellcheck import get_spell_checker
 
 _APP_SCHEME_REGISTERED = False
@@ -94,7 +94,6 @@ _PAGE_SIZE_IDS: Dict[str, QPageSize.PageSizeId] = {
     "letter": QPageSize.PageSizeId.Letter,
     "a4": QPageSize.PageSizeId.A4,
     "legal": QPageSize.PageSizeId.Legal,
-    "executive": QPageSize.PageSizeId.Executive,
 }
 
 _PAGE_DIM_CANON: Dict[str, str] = {k.lower(): k for k in PAGE_DIMENSIONS}
@@ -1448,71 +1447,7 @@ class WordDocumentTab(QWidget):
 
         return QPageLayout(page_size, orientation, margins, QPageLayout.Unit.Inch)
 
-    def _export_single_pdf(
-        self,
-        output_path: str,
-        callback: Optional[Callable[[str, bool], None]] = None,
-    ) -> None:
-        layout = self._build_page_layout()
-        target_norm = os.path.normcase(os.path.abspath(output_path))
-
-        def _on_pdf_finished(finished_path: str, success: bool) -> None:
-            if os.path.normcase(os.path.abspath(finished_path)) != target_norm:
-                return
-            try:
-                self._page.pdfPrintingFinished.disconnect(_on_pdf_finished)
-            except (RuntimeError, TypeError):
-                pass
-            final_ok = bool(success)
-            if final_ok and not self._is_closed:
-                stamp_pdf_headers_footers(finished_path, self._page_setup)
-            if callback is not None:
-                callback(finished_path, final_ok)
-
-        self._page.pdfPrintingFinished.connect(_on_pdf_finished)
-        self._page.printToPdf(output_path, layout)
-
-    def _export_mixed_orientation_pdf(
-        self,
-        sections: list,
-        output_path: str,
-        callback: Optional[Callable[[str, bool], None]] = None,
-    ) -> None:
-        groups: List[Dict[str, Any]] = []
-        for sec in sections:
-            if not isinstance(sec, dict):
-                continue
-            blocks = list(sec.get("blocks") or [])
-            if not blocks:
-                continue
-            ori = (
-                "landscape"
-                if str(sec.get("orientation") or "").strip().lower() == "landscape"
-                else "portrait"
-            )
-            cols_raw = sec.get("columns", 1)
-            cols = cols_raw if cols_raw in (1, 2, 3) else 1
-            if groups and groups[-1]["orientation"] == ori:
-                groups[-1]["blocks"].append(
-                    {
-                        "type": "sectionBreak",
-                        "attrs": {"orientation": ori, "columns": cols},
-                    }
-                )
-                groups[-1]["blocks"].extend(blocks)
-            else:
-                groups.append(
-                    {
-                        "orientation": ori,
-                        "columns": cols,
-                        "blocks": blocks,
-                    }
-                )
-
-        if len(groups) <= 1:
-            self._export_single_pdf(output_path, callback)
-            return
-
+    def _render_pdf_sections(self, groups, setup, output_path, callback):
         tmp_dir = tempfile.mkdtemp(prefix="np_pdf_sections_")
         tmp_pdfs: List[str] = [
             os.path.join(tmp_dir, f"section_{idx:03d}.pdf")
@@ -1559,7 +1494,7 @@ class WordDocumentTab(QWidget):
             try:
                 if ok and not self._is_closed:
                     final_ok = bool(
-                        merge_section_pdfs(tmp_pdfs, output_path, self._page_setup)
+                        merge_section_pdfs(tmp_pdfs, output_path, setup)
                     )
             finally:
                 if temp_tab in self._export_helper_tabs:
@@ -1583,7 +1518,7 @@ class WordDocumentTab(QWidget):
                 _finish(True)
                 return
             grp = groups[idx]
-            sec_setup = copy.deepcopy(self._page_setup)
+            sec_setup = copy.deepcopy(setup)
             sec_setup["orientation"] = grp["orientation"]
             sec_setup["columns"] = grp["columns"]
             sec_payload = {
@@ -1591,18 +1526,34 @@ class WordDocumentTab(QWidget):
                 "comments": [],
                 "page_setup": sec_setup,
             }
+            if idx == 0 and temp_tab._pending_theme:
+                temp_tab._run_js(f"window.editorAPI.setTheme({json.dumps(temp_tab._pending_theme)})")
             temp_tab.load_payload(sec_payload)
+            # Only the private print copy accepts revisions. Wait for fonts and pictures to settle.
+            temp_tab._run_js("""
+                window.__printReady = false;
+                window.editorAPI.acceptAllChanges();
+                document.body.offsetHeight;
+                Promise.all([document.fonts.ready, ...Array.from(document.images,
+                    image => image.decode().catch(() => null))]).then(() => {
+                    document.body.offsetHeight;
+                    window.__printReady = true;
+                });
+            """)
 
-            def _start_print() -> None:
+            def check_ready(ready):
                 if state["finished"] or self._is_closed or temp_tab._is_closed:
                     _finish(False)
-                    return
-                layout = self._build_page_layout(
-                    orientation_override=grp["orientation"]
-                )
-                temp_tab._page.printToPdf(tmp_pdfs[idx], layout)
+                elif ready:
+                    temp_tab._page.printToPdf(tmp_pdfs[idx], temp_tab._build_page_layout())
+                else:
+                    QTimer.singleShot(30, temp_tab, poll_ready)
 
-            QTimer.singleShot(120, _start_print)
+            def poll_ready():
+                if not state["finished"]:
+                    temp_tab._run_js("window.__printReady === true", check_ready)
+
+            poll_ready()
 
         def _on_section_pdf_finished(finished_path: str, success: bool) -> None:
             if state["finished"]:
@@ -1620,7 +1571,7 @@ class WordDocumentTab(QWidget):
             _print_current_group()
 
         timeout_timer.timeout.connect(lambda: _finish(False))
-        timeout_timer.start(45000)
+        timeout_timer.start(45000 + 5000 * len(groups))
 
         temp_tab._page.pdfPrintingFinished.connect(_on_section_pdf_finished)
         if temp_tab.is_ready:
@@ -1628,44 +1579,36 @@ class WordDocumentTab(QWidget):
         else:
             temp_tab.ready.connect(_print_current_group)
 
-    def export_pdf(
-        self,
-        output_path: str,
-        callback: Optional[Callable[[str, bool], None]] = None,
-    ) -> None:
-        if self._is_closed or getattr(self, "_page", None) is None:
-            if callback is not None:
+    def export_pdf(self, output_path: str, callback=None) -> None:
+        """Render one immutable snapshot, independent of zoom, editor overlays and theme."""
+        try:
+            if self._is_closed or not self.is_ready:
+                raise RuntimeError("Editor unavailable")
+            payload = self.get_payload_sync(strict=True)
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        except (RuntimeError, OSError):
+            if callback:
                 callback(output_path, False)
             return
+        setup = payload["page_setup"]
+        orientation = setup.get("orientation", "portrait")
+        columns = setup.get("columns", 1)
+        groups = []
+        blocks = []
 
-        out_dir = os.path.dirname(os.path.abspath(output_path))
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
+        def finish_page():
+            groups.append(dict(orientation=orientation, columns=columns,
+                               blocks=blocks or [{"type": "paragraph"}]))
 
-        sections: list = []
-        if self.is_ready:
-            live_setup = self._run_js_json_sync(
-                "window.editorAPI ? window.editorAPI.getPayload().page_setup : null"
-            )
-            if isinstance(live_setup, dict):
-                self._page_setup = {
-                    **copy.deepcopy(DEFAULT_PAGE_SETUP),
-                    **self._page_setup,
-                    **live_setup,
-                }
-            raw_sections = self._run_js_json_sync(
-                "window.editorAPI ? window.editorAPI.getSectionSpecs() : []"
-            )
-            if isinstance(raw_sections, list):
-                sections = raw_sections
-
-        distinct_orientations = {
-            str(s.get("orientation") or "portrait").strip().lower()
-            for s in sections
-            if isinstance(s, dict) and s.get("blocks")
-        }
-        if len(sections) > 1 and len(distinct_orientations) > 1:
-            self._export_mixed_orientation_pdf(sections, output_path, callback)
-            return
-
-        self._export_single_pdf(output_path, callback)
+        for block in payload["doc"].get("content", []):
+            if block.get("type") in ("sectionBreak", "pageBreak"):
+                finish_page()
+                blocks = []
+                attrs = block.get("attrs") or {}
+                orientation = attrs.get("orientation") or orientation
+                if block["type"] == "sectionBreak":
+                    columns = attrs.get("columns") or columns
+            else:
+                blocks.append(block)
+        finish_page()
+        self._render_pdf_sections(groups, setup, output_path, callback)
