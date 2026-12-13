@@ -362,6 +362,7 @@ class DictationPropertiesQtDialog(QDialog):
         v_form.addRow("Voice Mode:", mode_row)
 
         self._preset_cb = QComboBox(grp_voice)
+        self._add_windows_voices()
         presets = self.manager.list_preset_voices() if self.manager is not None else list(DEFAULT_PRESET_VOICES)
         for p in presets:
             self._preset_cb.addItem(format_preset_label(p), p)
@@ -697,6 +698,13 @@ class DictationPropertiesQtDialog(QDialog):
 
     # ------------------------------------------------------------------ Actions
 
+    def _add_windows_voices(self):
+        from PySide6.QtTextToSpeech import QTextToSpeech
+        if "sapi" in QTextToSpeech.availableEngines():
+            engine = QTextToSpeech("sapi")
+            for voice in engine.availableVoices():
+                self._preset_cb.addItem(f"Windows · {voice.name()} (instant)", "windows:" + voice.name())
+
     def _on_voice_mode_toggled(self) -> None:
         is_custom = self._custom_radio.isChecked()
         self._preset_cb.setEnabled(not is_custom)
@@ -803,6 +811,7 @@ class DictationPropertiesQtDialog(QDialog):
             self._preset_cb.blockSignals(True)
             try:
                 self._preset_cb.clear()
+                self._add_windows_voices()
                 for p in self.manager.list_preset_voices():
                     self._preset_cb.addItem(format_preset_label(p), p)
                 if cur_vid:

@@ -3126,6 +3126,17 @@ class QtSpreadsheetTab(QWidget):
         self._select_initial_cell()
         self.activeSheetChanged.emit("Sheet1")
 
+    def speech_text(self, selection=False):
+        """Read displayed cell values in row order, including zero and false."""
+        coords = self._selected_coords() if selection else self.engine.raw_cells
+        rows = {}
+        for r, c in sorted(coords):
+            value = self.engine.get_value(r, c)
+            if value is not None and value != "":
+                text = format_cell_display(value, self.engine.cell_styles.get((r, c)))
+                rows.setdefault(r, []).append(text)
+        return "\n".join(", ".join(values) for values in rows.values())
+
     def get_cached_context_char_count(self) -> int:
         """Return a cached O(len(raw_cells)) character estimate of AI sheet context."""
         if self._cached_ai_ctx_chars is not None:

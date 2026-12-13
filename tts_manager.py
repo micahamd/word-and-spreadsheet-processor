@@ -746,6 +746,7 @@ class ReverbTTSManager:
         self.voices_dir = Path(voices_dir) if voices_dir else VOICES_DIR
         self.settings = TTSSettings.load(self.settings_file)
 
+        self._windows_speech = None
         self._model_lock = threading.Lock()
         self._inference_lock = threading.Lock()
         self._playback_lock = threading.Lock()
@@ -910,32 +911,31 @@ class ReverbTTSManager:
 
             try:
                 dev_arg = None if desired_device == "auto" else desired_device
-                if self._use_anonymous_hf:
-                    with self._anonymous_hf_hub():
-                        new_tts = tts_cls.from_pretrained(REPO_ID, variant=desired_variant, device=dev_arg, token=False)
-                else:
-                    try:
-                        new_tts = tts_cls.from_pretrained(REPO_ID, variant=desired_variant, device=dev_arg)
-                    except Exception as exc:
-                        err_txt = str(exc).lower()
-                        if any(k in err_txt for k in ("401", "expired", "unauthorized", "token", "repository not found")):
-                            self._use_anonymous_hf = True
-                            with self._anonymous_hf_hub():
-                                new_tts = tts_cls.from_pretrained(REPO_ID, variant=desired_variant, device=dev_arg, token=False)
-                        else:
-                            raise
+                from huggingface_hub import try_to_load_from_cache
+                from reverb_tts.tts import REVISION, CODEC, CODEC_REVISION
+                import torch
+                if dev_arg == "cpu" or (dev_arg is None and not torch.cuda.is_available()):
+                    torch.set_num_threads(min(6, torch.get_num_threads()))
 
-                cached_presets: Optional[List[str]] = None
-                try:
-                    if self._use_anonymous_hf:
-                        with self._anonymous_hf_hub():
-                            names = new_tts.preset_voices()
-                    else:
-                        names = new_tts.preset_voices()
-                    if names:
-                        cached_presets = list(names)
-                except Exception:
-                    cached_presets = None
+                # Resolve pinned snapshots directly. Online discovery can fail even with all files cached.
+                model = try_to_load_from_cache(REPO_ID, "model/tokenizer.json", revision=REVISION)
+                codec = try_to_load_from_cache(CODEC, "model.safetensors", revision=CODEC_REVISION)
+                source = REPO_ID
+                kwargs = {}
+                if isinstance(model, str):
+                    weights = Path(model).parent / "safetensors" / desired_variant
+                    if all((weights / f).is_file() for f in ("config.json", "model.safetensors")):
+                        source = Path(model).parent.parent
+                if isinstance(codec, str) and Path(codec).with_name("config.json").is_file():
+                    kwargs["codec"] = str(Path(codec).parent)
+                new_tts = tts_cls.from_pretrained(source, variant=desired_variant, device=dev_arg,
+                                                  token=False, **kwargs)
+                cached_presets = None
+                if source == REPO_ID:
+                    try:
+                        cached_presets = new_tts.preset_voices()
+                    except Exception:
+                        pass
 
                 actual_dev = str(getattr(new_tts, "device", desired_device))
                 with self._inference_lock:
@@ -1013,6 +1013,12 @@ class ReverbTTSManager:
                 tts = self._tts
                 if tts is None:
                     raise RuntimeError("Reverb-TTS model is not loaded.")
+                from huggingface_hub import try_to_load_from_cache
+                from reverb_tts.tts import REVISION
+                for revision in (REVISION, "main"):
+                    cached = try_to_load_from_cache(REPO_ID, f"voices/{pname}.json", revision=revision)
+                    if isinstance(cached, str):
+                        return Voice.load(cached)
                 if self._use_anonymous_hf:
                     with self._anonymous_hf_hub():
                         return tts.preset_voice(pname)
@@ -1292,7 +1298,63 @@ class ReverbTTSManager:
                 seed=chunk_seed,
             )
             sr = int(getattr(self._tts, "sample_rate", 24000))
-        return np.asarray(audio, dtype=np.float32), sr
+        samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if not samples.size or not np.isfinite(samples).all() or not np.any(samples):
+            raise RuntimeError("Reverb returned empty or invalid speech.")
+        return samples, sr
+
+    def _speak_windows(self, chunks, voice_name, speed, cancel, status_cb, on_complete):
+        """Use the desktop speech engine on the Qt event loop."""
+        from PySide6.QtTextToSpeech import QTextToSpeech
+        from PySide6.QtCore import QTimer
+        engine = QTextToSpeech("sapi")
+        self._windows_speech = engine
+        pending = iter(enumerate(chunks, 1))
+
+        def finish(error=""):
+            if self._windows_speech is not engine:
+                return
+            self._windows_speech = None
+            engine.deleteLater()
+            self._set_speaking(False)
+            message = f"TTS Error: {error}" if error else "Dictation complete"
+            self._emit_status(message)
+            if status_cb:
+                status_cb(message)
+            if on_complete:
+                on_complete(bool(error))
+
+        def advance():
+            if cancel.is_set() or self._windows_speech is not engine:
+                return
+            item = next(pending, None)
+            if item is None:
+                finish()
+                return
+            number, phrase = item
+            msg = f"Reading segment {number}/{len(chunks)}"
+            self._emit_status(msg)
+            if status_cb:
+                status_cb(msg)
+            engine.say(phrase)
+
+        def changed(state):
+            if cancel.is_set():
+                return
+            if state == QTextToSpeech.State.Ready:
+                QTimer.singleShot(0, engine, advance)
+            elif state == QTextToSpeech.State.Error:
+                finish(engine.errorString() or "Windows speech unavailable")
+
+        voice = next((v for v in engine.availableVoices() if v.name() == voice_name), None)
+        if voice is None:
+            finish("Choose an installed Windows voice in Dictation Properties.")
+            return False
+        engine.setVoice(voice)
+        engine.setRate(max(-1.0, min(1.0, speed - 1.0)))
+        engine.stateChanged.connect(changed)
+        advance()
+        return True
 
     def speak(
         self,
@@ -1341,6 +1403,13 @@ class ReverbTTSManager:
             self._cancel_event = cancel_event
 
         self._set_speaking(True, tag=tag)
+        if self.settings.voice_type == "preset" and self.settings.voice_id.startswith("windows:"):
+            return self._speak_windows(chunks, self.settings.voice_id[8:], self.settings.speed,
+                                       cancel_event, status_cb, on_complete)
+        if len(chunks[0]) > 120:
+            first = split_into_dictation_chunks(chunks[0], max_chars_per_chunk=110)
+            if len(first) > 1:
+                chunks[:1] = [first[0], " ".join(first[1:])]
         audio_queue: "queue.Queue[Optional[Tuple[Any, ...]]]" = queue.Queue(maxsize=2)
         consumer_done = threading.Event()
 
@@ -1481,6 +1550,10 @@ class ReverbTTSManager:
             was_speaking = self._is_speaking
         if ev is not None:
             ev.set()
+        if self._windows_speech is not None:
+            engine, self._windows_speech = self._windows_speech, None
+            engine.stop()
+            engine.deleteLater()
         if WINSOUND_AVAILABLE and winsound is not None:
             try:
                 winsound.PlaySound(None, winsound.SND_PURGE)

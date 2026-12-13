@@ -3859,7 +3859,7 @@ class NoteProcessorWindow(QMainWindow):
                 "The TTS dictation module is unavailable because optional audio dependencies are missing.",
             )
             return False
-        if not REVERB_TTS_AVAILABLE:
+        if not REVERB_TTS_AVAILABLE and not self.tts_manager.settings.voice_id.startswith("windows:"):
             QMessageBox.information(
                 self,
                 "Reverb-TTS Not Installed",
@@ -3890,13 +3890,7 @@ class NoteProcessorWindow(QMainWindow):
             else:
                 sheet = self._current_sheet_tab()
                 if sheet is not None:
-                    coords = sheet._selected_coords()
-                    vals = [
-                        str(sheet.engine.get_value(r, c) or "")
-                        for r, c in coords
-                        if sheet.engine.get_value(r, c) not in (None, "")
-                    ]
-                    text_to_speak = ", ".join(vals).strip()
+                    text_to_speak = sheet.speech_text(selection=True)
                     clean_md = False
                     if not text_to_speak:
                         QMessageBox.information(self, "Read Selection", "Selected cells are empty.")
@@ -3926,7 +3920,7 @@ class NoteProcessorWindow(QMainWindow):
         else:
             sheet = self._current_sheet_tab()
             if sheet is not None:
-                text_to_speak = sheet.get_ai_context()
+                text_to_speak = sheet.speech_text()
                 if not text_to_speak.strip():
                     QMessageBox.information(self, "Read Document", "The spreadsheet is empty.")
                     return
@@ -3936,7 +3930,7 @@ class NoteProcessorWindow(QMainWindow):
         self.set_process_activity("dictation", True, "Preparing document dictation...")
         self.ribbon.setDictationState(True, "Preparing document dictation...")
         QApplication.processEvents()
-        started = self.tts_manager.speak(text_to_speak, clean_markdown=True, tag="document")
+        started = self.tts_manager.speak(text_to_speak, clean_markdown=doc is not None, tag="document")
         if not started:
             self.set_process_activity("dictation", False)
             self.ribbon.setDictationState(False)

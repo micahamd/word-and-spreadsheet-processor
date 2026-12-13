@@ -127,6 +127,12 @@ class Tools(TestCase):
                 self.assertIsInstance(get_llm_client(settings), client)
                 self.assertEqual(dialog.model_combo.currentText(), settings.get_available_models()[0])
 
+    def test_spoken_cells(self):
+        sheet = QtSpreadsheetTab()
+        sheet.model.set_cells_batch({(0, 0): "0", (0, 1): "=A1+2", (1, 0): "Summary"})
+        self.assertEqual(sheet.speech_text(), "0, 2\nSummary")
+        sheet.deleteLater()
+
     def test_distant_reference_is_included_once(self):
         sheet = QtSpreadsheetTab()
         sheet.model.set_cells_batch({(r, 0): str(r) for r in range(400)})
