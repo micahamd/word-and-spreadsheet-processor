@@ -3080,6 +3080,60 @@ class QtSpreadsheetTab(QWidget):
         """Export delimited data without changing workbook identity or saved state."""
         return filepath.lower().endswith((".csv", ".tsv")) and self._write_workbook(filepath)
 
+    def export_pdf(
+        self,
+        output_path: str,
+        callback: Optional[Callable[[str, bool], None]] = None,
+        *,
+        all_sheets: bool = False,
+    ) -> None:
+        """Export the active sheet or entire workbook to PDF."""
+        ok = False
+        try:
+            self._snapshot_current_sheet_state()
+            self._xsheet_eval_stack.clear()
+            for ws in self._sheets:
+                if ws.engine.has_cross_sheet_formulas():
+                    ws.engine.invalidate_cross_sheet_formulas()
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+            from core.spreadsheet_export import export_spreadsheet_pdf
+
+            title = getattr(self, "tab_title", None) or (
+                os.path.basename(self.file_path) if self.file_path else "Spreadsheet"
+            )
+            ok, _ = export_spreadsheet_pdf(
+                self._sheets,
+                self._active_sheet_idx,
+                output_path,
+                all_sheets=all_sheets,
+                title=title,
+            )
+        except Exception:
+            ok = False
+        if callback is not None:
+            callback(output_path, bool(ok))
+
+    def export_html(self, output_path: str, *, all_sheets: bool = False) -> None:
+        """Export the active sheet or entire workbook to standalone HTML."""
+        self._snapshot_current_sheet_state()
+        self._xsheet_eval_stack.clear()
+        for ws in self._sheets:
+            if ws.engine.has_cross_sheet_formulas():
+                ws.engine.invalidate_cross_sheet_formulas()
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        from core.spreadsheet_export import export_spreadsheet_html
+
+        title = getattr(self, "tab_title", None) or (
+            os.path.basename(self.file_path) if self.file_path else "Spreadsheet"
+        )
+        export_spreadsheet_html(
+            self._sheets,
+            self._active_sheet_idx,
+            output_path,
+            all_sheets=all_sheets,
+            title=title,
+        )
+
     def _write_workbook(self, filepath: str) -> bool:
         self._snapshot_current_sheet_state()
         try:

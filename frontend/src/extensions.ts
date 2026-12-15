@@ -1779,6 +1779,11 @@ export const CrossRef = Node.create({
 
 const captionNumberingPluginKey = new PluginKey('captionNumbering');
 
+let _captionNumberingLocked = false;
+export function setCaptionNumberingLocked(locked: boolean): void {
+  _captionNumberingLocked = Boolean(locked);
+}
+
 export const CaptionNumberingExtension = Extension.create({
   name: 'captionNumbering',
 
@@ -1787,6 +1792,7 @@ export const CaptionNumberingExtension = Extension.create({
       new Plugin({
         key: captionNumberingPluginKey,
         appendTransaction(transactions, _oldState, newState) {
+          if (_captionNumberingLocked) return null;
           if (!transactions.some((tr) => tr.docChanged)) return null;
 
           const counts: Record<string, number> = {};

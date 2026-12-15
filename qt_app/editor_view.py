@@ -318,6 +318,66 @@ class _WordWebEngineView(QWebEngineView):
         super().dropEvent(event)
 
 
+def _normalize_caption_label(raw: Any) -> str:
+    s = str(raw or "").strip()
+    low = s.lower()
+    if low == "figure":
+        return "Figure"
+    if low == "table":
+        return "Table"
+    if low == "equation":
+        return "Equation"
+    return s.title() if s else "Figure"
+
+
+def _bake_captions_and_crossrefs(doc_dict: dict) -> dict:
+    """Assign sequential caption numbers and resolve cross-references across the entire document."""
+    baked = copy.deepcopy(doc_dict)
+    counts: Dict[str, int] = {}
+    caption_map: Dict[str, tuple[str, int]] = {}
+    auto_seq = 0
+
+    def _walk_captions(node: Any) -> None:
+        nonlocal auto_seq
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "caption":
+            attrs = node.setdefault("attrs", {})
+            label = _normalize_caption_label(attrs.get("label"))
+            num = counts.get(label, 0) + 1
+            counts[label] = num
+            cid = str(attrs.get("captionId") or "").strip()
+            if not cid or cid in caption_map:
+                auto_seq += 1
+                cid = f"cap-baked-{auto_seq}"
+            attrs["label"] = label
+            attrs["number"] = num
+            attrs["captionId"] = cid
+            caption_map[cid] = (label, num)
+        for child in node.get("content") or ():
+            _walk_captions(child)
+
+    def _walk_crossrefs(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "crossRef":
+            attrs = node.setdefault("attrs", {})
+            tid = str(attrs.get("targetId") or "").strip()
+            target = caption_map.get(tid) if tid else None
+            if target is not None:
+                lbl, num = target
+                attrs["label"] = lbl
+                attrs["display"] = f"{lbl} {num}"
+            else:
+                attrs["display"] = "[Broken Ref]"
+        for child in node.get("content") or ():
+            _walk_crossrefs(child)
+
+    _walk_captions(baked)
+    _walk_crossrefs(baked)
+    return baked
+
+
 class WordDocumentTab(QWidget):
     """Word-processor document tab hosting the TipTap WebEngine canvas and Source Split pane."""
 
@@ -1525,6 +1585,7 @@ class WordDocumentTab(QWidget):
                 "doc": {"type": "doc", "content": grp["blocks"]},
                 "comments": [],
                 "page_setup": sec_setup,
+                "lockCaptionNumbering": True,
             }
             if idx == 0 and temp_tab._pending_theme:
                 temp_tab._run_js(f"window.editorAPI.setTheme({json.dumps(temp_tab._pending_theme)})")
@@ -1591,6 +1652,7 @@ class WordDocumentTab(QWidget):
                 callback(output_path, False)
             return
         setup = payload["page_setup"]
+        baked_doc = _bake_captions_and_crossrefs(payload["doc"])
         orientation = setup.get("orientation", "portrait")
         columns = setup.get("columns", 1)
         groups = []
@@ -1600,14 +1662,19 @@ class WordDocumentTab(QWidget):
             groups.append(dict(orientation=orientation, columns=columns,
                                blocks=blocks or [{"type": "paragraph"}]))
 
-        for block in payload["doc"].get("content", []):
-            if block.get("type") in ("sectionBreak", "pageBreak"):
-                finish_page()
-                blocks = []
+        for block in baked_doc.get("content", []):
+            btype = block.get("type")
+            if btype in ("sectionBreak", "pageBreak"):
                 attrs = block.get("attrs") or {}
-                orientation = attrs.get("orientation") or orientation
-                if block["type"] == "sectionBreak":
-                    columns = attrs.get("columns") or columns
+                next_orient = attrs.get("orientation") or orientation
+                next_cols = (attrs.get("columns") or columns) if btype == "sectionBreak" else columns
+                if next_orient != orientation or next_cols != columns:
+                    finish_page()
+                    blocks = []
+                    orientation = next_orient
+                    columns = next_cols
+                else:
+                    blocks.append(block)
             else:
                 blocks.append(block)
         finish_page()

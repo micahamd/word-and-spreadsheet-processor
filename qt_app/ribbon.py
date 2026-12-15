@@ -2119,9 +2119,24 @@ class WordRibbon(QWidget):
             )
             self._export_menu.addSeparator()
             self._export_menu.addAction(
+                "Print...", lambda: self.actionTriggered.emit("print_document", None)
+            )
+            self._export_menu.addAction(
+                "Print Preview...", lambda: self.actionTriggered.emit("print_preview", None)
+            )
+            self._export_menu.addAction(
+                "Export PDF...", lambda: self.actionTriggered.emit("export_pdf", None)
+            )
+            self._export_menu.addAction(
+                "Export HTML...", lambda: self.actionTriggered.emit("export_html", None)
+            )
+            self._export_menu.addSeparator()
+            self._export_menu.addAction(
                 "Copy as Markdown Table", lambda: self.actionTriggered.emit("sheet_copy_markdown", None)
             )
-            self._qa_export_btn.setToolTip("Save As XLSX/CSV/TSV/MDSHEET or Copy Markdown Table")
+            self._qa_export_btn.setToolTip(
+                "Save As XLSX/CSV/TSV/MDSHEET, Print, Export PDF/HTML, or Copy Markdown Table"
+            )
         else:
             self._export_menu.addAction(
                 "Save As Word (.docx)...", lambda: self.actionTriggered.emit("save_as_docx", None)
@@ -2131,6 +2146,12 @@ class WordRibbon(QWidget):
             )
             self._export_menu.addSeparator()
             self._export_menu.addAction(
+                "Print...", lambda: self.actionTriggered.emit("print_document", None)
+            )
+            self._export_menu.addAction(
+                "Print Preview...", lambda: self.actionTriggered.emit("print_preview", None)
+            )
+            self._export_menu.addAction(
                 "Export PDF...", lambda: self.actionTriggered.emit("export_pdf", None)
             )
             self._export_menu.addAction(
@@ -2139,7 +2160,7 @@ class WordRibbon(QWidget):
             self._export_menu.addAction(
                 "Publish Book or Reading Page...", lambda: self.actionTriggered.emit("publish_book", None)
             )
-            self._qa_export_btn.setToolTip("Save or publish DOCX, Markdown, PDF, HTML or EPUB")
+            self._qa_export_btn.setToolTip("Save, print, or publish DOCX, Markdown, PDF, HTML or EPUB")
 
     def set_mode(self, mode: str) -> None:
         """Switch ribbon between 'word' and 'spreadsheet' contextual tab sets."""

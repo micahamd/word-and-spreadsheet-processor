@@ -2,8 +2,10 @@
 import base64
 from datetime import datetime, timezone
 from html import escape
+from io import BytesIO
+import math
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
@@ -24,6 +26,180 @@ TAGS = dict(paragraph="p", bulletList="ul", orderedList="ol", taskList="ul", lis
 MARKS = dict(bold="strong", italic="em", underline="u", strike="s", code="code",
              superscript="sup", subscript="sub", highlight="mark")
 HEADER = '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"'
+
+_SHAPE_DEFAULT_SIZES = {
+    "hline": (480, 18),
+    "vline": (20, 140),
+    "arrow": (240, 24),
+    "rect": (260, 90),
+    "roundRect": (260, 90),
+    "ellipse": (140, 100),
+}
+
+
+def _render_shape_svg(attrs: dict) -> str:
+    """Render a TipTap ``shapeBlock`` node's attributes to an inline SVG element."""
+    raw_type = str((attrs or {}).get("shapeType") or "hline")
+    shape_type = raw_type if raw_type in _SHAPE_DEFAULT_SIZES else "hline"
+    def_w, def_h = _SHAPE_DEFAULT_SIZES[shape_type]
+
+    try:
+        raw_w = float((attrs or {}).get("width") or def_w)
+        w = max(16, min(1200, round(raw_w))) if math.isfinite(raw_w) and raw_w > 0 else def_w
+    except (TypeError, ValueError):
+        w = def_w
+
+    try:
+        raw_h = float((attrs or {}).get("height") or def_h)
+        h = max(12, min(900, round(raw_h))) if math.isfinite(raw_h) and raw_h > 0 else def_h
+    except (TypeError, ValueError):
+        h = def_h
+
+    try:
+        raw_sw = float((attrs or {}).get("strokeWidth") or 2)
+        sw = max(1, min(12, round(raw_sw))) if math.isfinite(raw_sw) else 2
+    except (TypeError, ValueError):
+        sw = 2
+
+    stroke_style = str((attrs or {}).get("strokeStyle") or "solid")
+    if stroke_style not in ("solid", "dashed", "dotted", "double"):
+        stroke_style = "solid"
+
+    stroke = str((attrs or {}).get("strokeColor") or "").strip() or "currentColor"
+    fill = str((attrs or {}).get("fillColor") or "").strip() or "none"
+    try:
+        rot = int(round(float((attrs or {}).get("rotation") or 0))) % 360
+    except (TypeError, ValueError):
+        rot = 0
+    label = str((attrs or {}).get("label") or "")
+
+    if rot == 0:
+        rot_w, rot_h = w, h
+    else:
+        rad = math.radians(rot)
+        rot_w = max(16, math.ceil(abs(w * math.cos(rad)) + abs(h * math.sin(rad))))
+        rot_h = max(12, math.ceil(abs(w * math.sin(rad)) + abs(h * math.cos(rad))))
+
+    dash = ""
+    if stroke_style == "dashed":
+        dash = f"{max(4, sw * 4)} {max(3, sw * 2.4):g}"
+    elif stroke_style == "dotted":
+        dash = f"{max(1.5, sw):g} {max(3, sw * 2.2):g}"
+
+    dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+    linecap = "round" if stroke_style == "dotted" else "butt"
+    s_esc = escape(stroke, quote=True)
+    f_esc = escape(fill, quote=True)
+
+    shapes: list[str] = []
+    if shape_type == "hline":
+        mid_y = h / 2.0
+        if stroke_style == "double":
+            sep = max(2.0, sw + 1.5)
+            d_sw = max(1.0, sw * 0.75)
+            shapes.append(
+                f'<line x1="0" y1="{mid_y - sep / 2:.2f}" x2="{w}" y2="{mid_y - sep / 2:.2f}" '
+                f'stroke="{s_esc}" stroke-width="{d_sw:g}"/>'
+            )
+            shapes.append(
+                f'<line x1="0" y1="{mid_y + sep / 2:.2f}" x2="{w}" y2="{mid_y + sep / 2:.2f}" '
+                f'stroke="{s_esc}" stroke-width="{d_sw:g}"/>'
+            )
+        else:
+            shapes.append(
+                f'<line x1="0" y1="{mid_y:.2f}" x2="{w}" y2="{mid_y:.2f}" '
+                f'stroke="{s_esc}" stroke-width="{sw}" stroke-linecap="{linecap}"{dash_attr}/>'
+            )
+    elif shape_type == "vline":
+        mid_x = w / 2.0
+        if stroke_style == "double":
+            sep = max(2.0, sw + 1.5)
+            d_sw = max(1.0, sw * 0.75)
+            shapes.append(
+                f'<line x1="{mid_x - sep / 2:.2f}" y1="0" x2="{mid_x - sep / 2:.2f}" y2="{h}" '
+                f'stroke="{s_esc}" stroke-width="{d_sw:g}"/>'
+            )
+            shapes.append(
+                f'<line x1="{mid_x + sep / 2:.2f}" y1="0" x2="{mid_x + sep / 2:.2f}" y2="{h}" '
+                f'stroke="{s_esc}" stroke-width="{d_sw:g}"/>'
+            )
+        else:
+            shapes.append(
+                f'<line x1="{mid_x:.2f}" y1="0" x2="{mid_x:.2f}" y2="{h}" '
+                f'stroke="{s_esc}" stroke-width="{sw}" stroke-linecap="{linecap}"{dash_attr}/>'
+            )
+    elif shape_type == "arrow":
+        mid_y = h / 2.0
+        head_len = min(w * 0.4, max(9.0, sw * 4.5))
+        head_half_h = min(h * 0.45, max(5.0, sw * 2.5))
+        x_end = max(4.0, w - head_len)
+        shapes.append(
+            f'<line x1="0" y1="{mid_y:.2f}" x2="{x_end:.2f}" y2="{mid_y:.2f}" '
+            f'stroke="{s_esc}" stroke-width="{sw}" stroke-linecap="{linecap}"{dash_attr}/>'
+        )
+        shapes.append(
+            f'<polygon points="{w},{mid_y:.2f} {x_end:.2f},{mid_y - head_half_h:.2f} '
+            f'{x_end:.2f},{mid_y + head_half_h:.2f}" fill="{s_esc}"/>'
+        )
+    elif shape_type in ("rect", "roundRect"):
+        pad = max(1.0, sw / 2.0 + 1.0)
+        inner_w = max(4.0, w - pad * 2.0)
+        inner_h = max(4.0, h - pad * 2.0)
+        rx = round(min(14.0, min(inner_w, inner_h) * 0.22)) if shape_type == "roundRect" else 0
+        rx_attr = f' rx="{rx}" ry="{rx}"' if rx > 0 else ""
+        outer_sw = max(1.0, sw * 0.75) if stroke_style == "double" else sw
+        shapes.append(
+            f'<rect x="{pad:.2f}" y="{pad:.2f}" width="{inner_w:.2f}" height="{inner_h:.2f}" '
+            f'fill="{f_esc}" stroke="{s_esc}" stroke-width="{outer_sw:g}"{rx_attr}{dash_attr}/>'
+        )
+        if stroke_style == "double" and inner_w > 12 and inner_h > 12:
+            gap = max(3.0, sw + 2.0)
+            i_rx = max(0.0, rx - gap / 2.0) if rx > 0 else 0.0
+            i_rx_attr = f' rx="{i_rx:g}" ry="{i_rx:g}"' if i_rx > 0 else ""
+            shapes.append(
+                f'<rect x="{pad + gap:.2f}" y="{pad + gap:.2f}" '
+                f'width="{inner_w - gap * 2:.2f}" height="{inner_h - gap * 2:.2f}" '
+                f'fill="none" stroke="{s_esc}" stroke-width="{max(1.0, sw * 0.75):g}"{i_rx_attr}/>'
+            )
+    else:  # ellipse
+        pad = max(1.0, sw / 2.0 + 1.0)
+        inner_w = max(4.0, w - pad * 2.0)
+        inner_h = max(4.0, h - pad * 2.0)
+        outer_sw = max(1.0, sw * 0.75) if stroke_style == "double" else sw
+        shapes.append(
+            f'<ellipse cx="{w / 2.0:.2f}" cy="{h / 2.0:.2f}" rx="{inner_w / 2.0:.2f}" '
+            f'ry="{inner_h / 2.0:.2f}" fill="{f_esc}" stroke="{s_esc}" '
+            f'stroke-width="{outer_sw:g}"{dash_attr}/>'
+        )
+        if stroke_style == "double" and inner_w > 14 and inner_h > 14:
+            gap = max(3.0, sw + 2.0)
+            shapes.append(
+                f'<ellipse cx="{w / 2.0:.2f}" cy="{h / 2.0:.2f}" '
+                f'rx="{max(2.0, inner_w / 2.0 - gap):.2f}" '
+                f'ry="{max(2.0, inner_h / 2.0 - gap):.2f}" '
+                f'fill="none" stroke="{s_esc}" stroke-width="{max(1.0, sw * 0.75):g}"/>'
+            )
+
+    if label.strip():
+        shapes.append(
+            f'<text x="{w / 2.0:.2f}" y="{h / 2.0:.2f}" text-anchor="middle" '
+            'dominant-baseline="central" font-family="system-ui,sans-serif" font-size="13" '
+            f'fill="{s_esc}">{escape(label)}</text>'
+        )
+
+    inner = "".join(shapes)
+    if rot != 0:
+        inner = (
+            f'<g transform="translate({rot_w / 2.0:.2f}, {rot_h / 2.0:.2f}) '
+            f'rotate({rot}) translate({-w / 2.0:.2f}, {-h / 2.0:.2f})">{inner}</g>'
+        )
+    else:
+        inner = f"<g>{inner}</g>"
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{rot_w}" height="{rot_h}" '
+        f'viewBox="0 0 {rot_w} {rot_h}" style="max-width:100%;height:auto;">{inner}</svg>'
+    )
 
 
 def publish(payload, path, title, author="", language="en", *, epub=True):
@@ -54,14 +230,51 @@ def publish(payload, path, title, author="", language="en", *, epub=True):
         if kind == "image":
             src = attrs.get("src") or ""
             alt = escape(attrs.get("alt") or "")
-            match = re.fullmatch(r"data:image/(jpeg|png|gif);base64,(.+)", src)
+            match = re.fullmatch(
+                r"data:image/(jpeg|jpg|png|gif|webp|bmp|svg\+xml);(base64|utf8),(.+)",
+                src,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
             if not match:
-                raise ValueError("Embed images as JPEG, PNG or GIF before publishing.")
+                raise ValueError(
+                    "Embed images as JPEG, PNG, GIF, WEBP, BMP, or SVG before publishing."
+                )
             if epub:
-                ext, data = match.groups()
+                subtype, encoding, raw_data = match.groups()
+                subtype = subtype.lower()
+                encoding = encoding.lower()
+                if encoding == "base64":
+                    data_bytes = base64.b64decode(raw_data, validate=True)
+                else:
+                    svg_text = unquote(raw_data) if ("%" in raw_data and "<" not in raw_data) else raw_data
+                    data_bytes = svg_text.encode("utf-8")
+
+                if subtype == "svg+xml":
+                    ext, mime = "svg", "image/svg+xml"
+                elif subtype in ("jpg", "jpeg"):
+                    ext, mime = "jpg", "image/jpeg"
+                elif subtype in ("webp", "bmp"):
+                    try:
+                        from PIL import Image
+
+                        with Image.open(BytesIO(data_bytes)) as im:
+                            buf = BytesIO()
+                            im.save(buf, format="PNG")
+                            data_bytes = buf.getvalue()
+                        ext, mime = "png", "image/png"
+                    except Exception:
+                        ext, mime = subtype, f"image/{subtype}"
+                else:
+                    ext, mime = subtype, f"image/{subtype}"
+
                 src = f"image{len(assets)}.{ext}"
-                assets[src] = ("image/" + ext, base64.b64decode(data, validate=True))
+                assets[src] = (mime, data_bytes)
             return f'<img src="{escape(src)}" alt="{alt}"/>'
+        if kind == "shapeBlock":
+            align = str(attrs.get("align") or "center").strip().lower()
+            if align not in ("left", "center", "right"):
+                align = "center"
+            return f'<figure style="text-align:{align};margin:1em 0;">{_render_shape_svg(attrs)}</figure>'
         if kind in ("sectionBreak", "pageBreak"):
             return '<div class="break"></div>'
         if kind == "hardBreak":
@@ -82,6 +295,16 @@ def publish(payload, path, title, author="", language="en", *, epub=True):
             label = re.sub("<[^>]+>", "", body).strip() or "Section"
             headings.append((anchor, label))
             return f'<h{level} id="{anchor}">{body}</h{level}>'
+        if kind == "caption":
+            lbl = str(attrs.get("label") or "").strip()
+            num = attrs.get("number")
+            if lbl and num not in (None, ""):
+                prefix = f"<strong>{escape(lbl)} {escape(str(num))}: </strong>"
+            elif lbl:
+                prefix = f"<strong>{escape(lbl)}: </strong>"
+            else:
+                prefix = ""
+            return f"<p>{prefix}{body}</p>"
         if kind not in TAGS:
             raise ValueError(f"Unsupported publication element ({kind}). Use PDF to preserve this layout.")
         tag = TAGS[kind]

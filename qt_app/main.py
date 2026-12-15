@@ -10,6 +10,7 @@ import mimetypes
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Ensure project root is importable when running `python qt_app/main.py` directly.
@@ -17,7 +18,7 @@ _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
-from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -611,6 +612,10 @@ class NoteProcessorWindow(QMainWindow):
         act_pdf = QAction("Export &PDF...", self)
         act_pdf.triggered.connect(self.export_pdf)
         file_menu.addAction(act_pdf)
+        act_print = QAction("&Print...", self)
+        act_print.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        act_print.triggered.connect(self.print_document)
+        file_menu.addAction(act_print)
         self.preview_action = file_menu.addAction("Print Pre&view…", self.print_preview)
         self.preview_action.setShortcut(QKeySequence("Ctrl+P"))
 
@@ -1558,15 +1563,70 @@ class NoteProcessorWindow(QMainWindow):
         return False
 
     def print_preview(self):
-        tab = self._current_word_tab()
-        if not tab:
-            QMessageBox.information(self, "Print Preview", "Open a document to preview its pages.")
+        doc = self._current_word_tab()
+        sheet = None if doc is not None else self._current_sheet_tab()
+        tab = doc if doc is not None else sheet
+        if tab is None:
+            QMessageBox.information(self, "Print Preview", "Open a document or spreadsheet to preview its pages.")
             return
-        if tab.source_editor.document().isModified():
+        if doc is not None and doc.source_editor.document().isModified():
             QMessageBox.warning(self, "Unapplied Markdown", "Apply your Markdown changes before previewing.")
             return
         from qt_app.print_preview import preview
         preview(self, tab)
+
+    def print_document(self) -> None:
+        """Render the active Word document or spreadsheet to PDF and open the system print dialog."""
+        doc = self._current_word_tab()
+        sheet = None if doc is not None else self._current_sheet_tab()
+        tab = doc if doc is not None else sheet
+        if tab is None:
+            QMessageBox.information(self, "Print", "Open a document or spreadsheet to print.")
+            return
+        if doc is not None and doc.source_editor.document().isModified():
+            QMessageBox.warning(self, "Unapplied Markdown", "Apply your Markdown changes before printing.")
+            return
+
+        tmp_dir = tempfile.TemporaryDirectory(prefix="np_print_", ignore_cleanup_errors=True)
+        tmp_pdf = os.path.join(tmp_dir.name, "print_job.pdf")
+        state: Dict[str, bool] = {"done": False, "ok": False}
+        loop = QEventLoop(self)
+
+        def _on_ready(_path: str, ok: bool) -> None:
+            state["done"] = True
+            state["ok"] = bool(ok)
+            if loop.isRunning():
+                loop.quit()
+
+        self.set_process_activity("export", True, "Preparing print job...")
+        try:
+            if sheet is not None:
+                sheet.export_pdf(
+                    tmp_pdf,
+                    callback=_on_ready,
+                    all_sheets=(sheet.sheet_count() > 1),
+                )
+            else:
+                doc.export_pdf(tmp_pdf, callback=_on_ready)
+            if not state["done"]:
+                QTimer.singleShot(60000, loop.quit)
+                loop.exec()
+            self.set_process_activity("export", False, "")
+            if not state["ok"] or not os.path.isfile(tmp_pdf):
+                QMessageBox.warning(self, "Print Failed", "Could not prepare the document for printing.")
+                return
+            from qt_app.print_preview import print_pdf_file
+
+            title = getattr(tab, "tab_title", None) or (
+                os.path.basename(tab.file_path) if getattr(tab, "file_path", None) else "Document"
+            )
+            print_pdf_file(self, tmp_pdf, job_title=title)
+        finally:
+            self.set_process_activity("export", False, "")
+            try:
+                tmp_dir.cleanup()
+            except Exception:
+                pass
 
     def _write_word_tab_to_path(
         self,
@@ -1698,10 +1758,52 @@ class NoteProcessorWindow(QMainWindow):
         return ok
 
     def export_pdf(self) -> None:
-        """Export the active Word document to PDF via QWebEnginePage.printToPdf."""
+        """Export the active Word document or spreadsheet to PDF."""
         doc = self._current_word_tab()
-        if doc is None:
-            QMessageBox.information(self, "Export PDF", "Open or select a Word document tab to export PDF.")
+        sheet = None if doc is not None else self._current_sheet_tab()
+        if doc is None and sheet is None:
+            QMessageBox.information(
+                self,
+                "Export PDF",
+                "Open or select a document or spreadsheet tab to export PDF.",
+            )
+            return
+
+        if sheet is not None:
+            tab_title = getattr(sheet, "tab_title", None) or "Spreadsheet"
+            initial = (
+                os.path.splitext(sheet.file_path)[0] + ".pdf"
+                if sheet.file_path
+                else os.path.join(self._default_dialog_dir(), f"{tab_title}.pdf")
+            )
+            out_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export PDF",
+                initial,
+                "PDF Document (*.pdf)",
+            )
+            if not out_path:
+                return
+            if not out_path.lower().endswith(".pdf"):
+                out_path += ".pdf"
+
+            def _on_sheet_pdf_done(finished_path: str, success: bool) -> None:
+                if success:
+                    self.set_process_activity(
+                        "export", False, f"Exported PDF: {os.path.basename(finished_path)}"
+                    )
+                else:
+                    self.set_process_activity("export", False, "")
+                    QMessageBox.warning(
+                        self, "Export PDF Failed", f"Could not write PDF to:\n{finished_path}"
+                    )
+
+            self.set_process_activity("export", True, "Exporting PDF...")
+            sheet.export_pdf(
+                out_path,
+                callback=_on_sheet_pdf_done,
+                all_sheets=(sheet.sheet_count() > 1),
+            )
             return
 
         if doc.source_editor.document().isModified():
@@ -1785,10 +1887,48 @@ class NoteProcessorWindow(QMainWindow):
             QMessageBox.critical(self, "Publication failed", str(exc))
 
     def export_html(self) -> None:
-        """Export the active Word document to standalone HTML."""
+        """Export the active Word document or spreadsheet to standalone HTML."""
         doc = self._current_word_tab()
-        if doc is None:
-            QMessageBox.information(self, "Export HTML", "Open or select a Word document tab to export HTML.")
+        sheet = None if doc is not None else self._current_sheet_tab()
+        if doc is None and sheet is None:
+            QMessageBox.information(
+                self,
+                "Export HTML",
+                "Open or select a document or spreadsheet tab to export HTML.",
+            )
+            return
+
+        if sheet is not None:
+            tab_title = getattr(sheet, "tab_title", None) or "Spreadsheet"
+            initial = (
+                os.path.splitext(sheet.file_path)[0] + ".html"
+                if sheet.file_path
+                else os.path.join(self._default_dialog_dir(), f"{tab_title}.html")
+            )
+            out_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export HTML",
+                initial,
+                "HTML Document (*.html *.htm)",
+            )
+            if not out_path:
+                return
+            if not out_path.lower().endswith((".html", ".htm")):
+                out_path += ".html"
+
+            self.set_process_activity("export", True, "Exporting HTML...")
+            try:
+                sheet.export_html(out_path, all_sheets=(sheet.sheet_count() > 1))
+                self.set_process_activity(
+                    "export", False, f"Exported HTML: {os.path.basename(out_path)}"
+                )
+            except Exception as exc:
+                self.set_process_activity("export", False, "")
+                QMessageBox.critical(self, "Export HTML Failed", str(exc))
+            return
+
+        if doc.source_editor.document().isModified():
+            QMessageBox.warning(self, "Unapplied Markdown", "Apply your Markdown changes before exporting.")
             return
 
         base_hint = doc.file_path or doc.source_file_path
@@ -1809,19 +1949,23 @@ class NoteProcessorWindow(QMainWindow):
             out_path += ".html"
 
         self.set_process_activity("export", True, "Exporting HTML...")
-        payload = doc.get_payload_sync()
-        md_text = doc.get_markdown_sync(include_deleted=False, include_comments=False)
         base_dir = os.path.dirname(doc.file_path) if doc.file_path else None
 
         try:
+            payload = doc.get_payload_sync(strict=True)
+            md_text = doc.get_markdown_sync(include_deleted=False, include_comments=False)
             if EXPORT_MANAGER_AVAILABLE and export_manager is not None:
                 try:
-                    export_manager.export_to_html(
-                        md_text,
+                    save_atomic(
                         out_path,
-                        theme=self.settings,
-                        base_path=base_dir,
-                        page_settings=payload.get("page_setup"),
+                        lambda staged: export_manager.export_to_html(
+                            md_text,
+                            staged,
+                            theme=self.settings,
+                            base_path=base_dir,
+                            page_settings=payload.get("page_setup"),
+                        ),
+                        set(),
                     )
                     self.set_process_activity(
                         "export", False, f"Exported HTML: {os.path.basename(out_path)}"
@@ -1839,8 +1983,11 @@ class NoteProcessorWindow(QMainWindow):
                 "line-height:1.6;white-space:pre-wrap;}</style></head>"
                 f"<body>{escaped}</body></html>"
             )
-            with open(out_path, "w", encoding="utf-8") as fh:
-                fh.write(fallback_html)
+            save_atomic(
+                out_path,
+                lambda staged: Path(staged).write_text(fallback_html, encoding="utf-8"),
+                set(),
+            )
             self.set_process_activity(
                 "export", False, f"Exported HTML: {os.path.basename(out_path)}"
             )
@@ -2163,6 +2310,12 @@ class NoteProcessorWindow(QMainWindow):
             return
         if action == "save_as_md":
             self.save_file_as(".md")
+            return
+        if action == "print_document":
+            self.print_document()
+            return
+        if action == "print_preview":
+            self.print_preview()
             return
         if action == "export_pdf":
             self.export_pdf()
@@ -2647,6 +2800,7 @@ class NoteProcessorWindow(QMainWindow):
             CommandEntry("file.save_md", "Save As Markdown (.md)...", "File", "", lambda: self.save_file_as(".md"), "export markdown"),
             CommandEntry("file.publish", "Publish Book or Reading Page", "File", "", self.publish_book, "epub html contents"),
             CommandEntry("file.export_pdf", "Export PDF...", "File", "", self.export_pdf, "print pdf"),
+            CommandEntry("file.print", "File: Print...", "File", "Ctrl+Shift+P", self.print_document, "print physical printer"),
             CommandEntry("file.print_preview", "Print Preview", "File", "Ctrl+P",
                          self.print_preview, "print pdf layout"),
             # Edit

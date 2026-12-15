@@ -1737,8 +1737,13 @@ body[data-theme='dark'] .sheet-break-band {
     break-after: avoid;
   }
 
-  .ProseMirror tr, .ProseMirror > p {
+  .ProseMirror tr {
     break-inside: avoid;
+  }
+
+  .ProseMirror > p {
+    orphans: 2;
+    widows: 2;
   }
 
   .ProseMirror .comment-anchor, .ProseMirror .comment-anchor.resolved {

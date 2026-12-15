@@ -45,6 +45,7 @@ import {
   SectionBreak,
   ShapeBlock,
   normalizeShapeAttrs,
+  setCaptionNumberingLocked,
   setResolvedComments,
   syncResolvedCommentDOM,
 } from './extensions';
@@ -2018,6 +2019,7 @@ const editorAPI = {
     try {
       applyPageSetupToDOM(data.page_setup || DEFAULT_PAGE_SETUP);
       setResolvedComments(resolvedIds);
+      setCaptionNumberingLocked(Boolean(data && data.lockCaptionNumbering));
       editor.commands.setContent(cleanDoc, false);
       syncResolvedCommentDOM();
       refreshPagination(editor.view);
