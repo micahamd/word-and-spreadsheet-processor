@@ -8,6 +8,7 @@ bidirectional AI Chat integration, and Excel/TSV/CSV/Markdown table interoperabi
 
 import ast
 import bisect
+import calendar
 import csv
 import datetime
 import decimal
@@ -335,7 +336,7 @@ def _transform_outside_strings(formula: str, pattern: re.Pattern, repl_fn: Calla
     """Apply regex substitution only outside single/double-quoted string literals."""
     parts = []
     last_end = 0
-    for m in re.finditer(r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', formula):
+    for m in re.finditer(r'("(?:""|[^"])*"|\'(?:\'\'|[^\'])*\')', formula):
         chunk = formula[last_end:m.start()]
         parts.append(pattern.sub(repl_fn, chunk))
         parts.append(m.group(0))
@@ -394,11 +395,21 @@ def shift_formula_references(formula: str, dr: int, dc: int) -> str:
     return _transform_outside_strings(formula, pattern, _repl)
 
 
-def _adjust_formula_for_structural_edit(formula: str, axis: str, boundary: int, delta: int) -> str:
-    """Adjust all formula references for row/col insert or delete, ignoring $ locks and marking deleted targets #REF!."""
-    if not formula or not formula.startswith("=") or delta == 0:
-        return formula
+_STRUCTURAL_REF_BODY = (
+    r'(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*):(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
+    r'|(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(])'
+    r'|(\$?)([1-9][0-9]*):(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
+    r'|(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
+)
 
+
+def _shift_structural_ref_groups(
+    groups: Tuple[Optional[str], ...],
+    axis: str,
+    boundary: int,
+    delta: int,
+) -> Optional[str]:
+    """Shift a 20-group structural reference tuple; return None when invalid/unchanged."""
     def _adj_range_pair(v1: int, v2: int) -> Optional[Tuple[int, int]]:
         lo, hi = min(v1, v2), max(v1, v2)
         if delta > 0:
@@ -422,93 +433,147 @@ def _adjust_formula_for_structural_edit(formula: str, axis: str, boundary: int, 
             return None
         return v + delta if v > del_end else v
 
-    def _repl(m):
-        try:
-            # 1. Bounded cell range: [$]C1[$]R1:[$]C2[$]R2
-            if m.group(2) is not None:
-                ac1, c1_s, ar1, r1_s, ac2, c2_s, ar2, r2_s = m.groups()[:8]
-                c1, r1 = col_letter_to_index(c1_s), int(r1_s) - 1
-                c2, r2 = col_letter_to_index(c2_s), int(r2_s) - 1
-                if not (_is_valid_sheet_coord(r1, c1) and _is_valid_sheet_coord(r2, c2)):
-                    return m.group(0)
-                if axis == "row":
-                    res = _adj_range_pair(r1, r2)
-                    if res is None:
-                        return "#REF!"
-                    nr1, nr2 = res
-                    nc1, nc2 = c1, c2
-                else:
-                    res = _adj_range_pair(c1, c2)
-                    if res is None:
-                        return "#REF!"
-                    nc1, nc2 = res
-                    nr1, nr2 = r1, r2
-                if not (_is_valid_sheet_coord(nr1, nc1) and _is_valid_sheet_coord(nr2, nc2)):
-                    return "#REF!"
-                p1 = f"{'$' if ac1 else ''}{col_index_to_letter(nc1)}{'$' if ar1 else ''}{nr1 + 1}"
-                p2 = f"{'$' if ac2 else ''}{col_index_to_letter(nc2)}{'$' if ar2 else ''}{nr2 + 1}"
-                return f"{p1}:{p2}"
-
-            # 2. Whole-column range: [$]C1:[$]C2
-            if m.group(10) is not None:
-                ac1, c1_s, ac2, c2_s = m.group(9), m.group(10), m.group(11), m.group(12)
-                c1, c2 = col_letter_to_index(c1_s), col_letter_to_index(c2_s)
-                if not (0 <= c1 < MAX_SHEET_COLS and 0 <= c2 < MAX_SHEET_COLS):
-                    return m.group(0)
-                if axis != "col":
-                    return m.group(0)
-                res = _adj_range_pair(c1, c2)
-                if res is None:
-                    return "#REF!"
-                nc1, nc2 = res
-                if not (0 <= nc1 < MAX_SHEET_COLS and 0 <= nc2 < MAX_SHEET_COLS):
-                    return "#REF!"
-                return f"{'$' if ac1 else ''}{col_index_to_letter(nc1)}:{'$' if ac2 else ''}{col_index_to_letter(nc2)}"
-
-            # 3. Whole-row range: [$]R1:[$]R2
-            if m.group(14) is not None:
-                ar1, r1_s, ar2, r2_s = m.group(13), m.group(14), m.group(15), m.group(16)
-                r1, r2 = int(r1_s) - 1, int(r2_s) - 1
-                if not (0 <= r1 < MAX_SHEET_ROWS and 0 <= r2 < MAX_SHEET_ROWS):
-                    return m.group(0)
-                if axis != "row":
-                    return m.group(0)
+    try:
+        # 1. Bounded cell range: [$]C1[$]R1:[$]C2[$]R2
+        if groups[1] is not None:
+            ac1, c1_s, ar1, r1_s, ac2, c2_s, ar2, r2_s = groups[:8]
+            c1, r1 = col_letter_to_index(c1_s), int(r1_s) - 1
+            c2, r2 = col_letter_to_index(c2_s), int(r2_s) - 1
+            if not (_is_valid_sheet_coord(r1, c1) and _is_valid_sheet_coord(r2, c2)):
+                return None
+            if axis == "row":
                 res = _adj_range_pair(r1, r2)
                 if res is None:
                     return "#REF!"
                 nr1, nr2 = res
-                if not (0 <= nr1 < MAX_SHEET_ROWS and 0 <= nr2 < MAX_SHEET_ROWS):
-                    return "#REF!"
-                return f"{'$' if ar1 else ''}{nr1 + 1}:{'$' if ar2 else ''}{nr2 + 1}"
-
-            # 4. Single cell ref: [$]C[$]R
-            ac, col_s, ar, row_s = m.group(17), m.group(18), m.group(19), m.group(20)
-            c, r = col_letter_to_index(col_s), int(row_s) - 1
-            if not _is_valid_sheet_coord(r, c):
-                return m.group(0)
-            if axis == "row":
-                nr = _adj_single(r)
-                if nr is None:
-                    return "#REF!"
-                nc = c
+                nc1, nc2 = c1, c2
             else:
-                nc = _adj_single(c)
-                if nc is None:
+                res = _adj_range_pair(c1, c2)
+                if res is None:
                     return "#REF!"
-                nr = r
-            if not _is_valid_sheet_coord(nr, nc):
+                nc1, nc2 = res
+                nr1, nr2 = r1, r2
+            if not (_is_valid_sheet_coord(nr1, nc1) and _is_valid_sheet_coord(nr2, nc2)):
                 return "#REF!"
-            return f"{'$' if ac else ''}{col_index_to_letter(nc)}{'$' if ar else ''}{nr + 1}"
-        except Exception:
-            return m.group(0)
+            p1 = f"{'$' if ac1 else ''}{col_index_to_letter(nc1)}{'$' if ar1 else ''}{nr1 + 1}"
+            p2 = f"{'$' if ac2 else ''}{col_index_to_letter(nc2)}{'$' if ar2 else ''}{nr2 + 1}"
+            return f"{p1}:{p2}"
+
+        # 2. Whole-column range: [$]C1:[$]C2
+        if groups[9] is not None:
+            ac1, c1_s, ac2, c2_s = groups[8], groups[9], groups[10], groups[11]
+            c1, c2 = col_letter_to_index(c1_s), col_letter_to_index(c2_s)
+            if not (0 <= c1 < MAX_SHEET_COLS and 0 <= c2 < MAX_SHEET_COLS):
+                return None
+            if axis != "col":
+                return None
+            res = _adj_range_pair(c1, c2)
+            if res is None:
+                return "#REF!"
+            nc1, nc2 = res
+            if not (0 <= nc1 < MAX_SHEET_COLS and 0 <= nc2 < MAX_SHEET_COLS):
+                return "#REF!"
+            return f"{'$' if ac1 else ''}{col_index_to_letter(nc1)}:{'$' if ac2 else ''}{col_index_to_letter(nc2)}"
+
+        # 3. Whole-row range: [$]R1:[$]R2
+        if groups[13] is not None:
+            ar1, r1_s, ar2, r2_s = groups[12], groups[13], groups[14], groups[15]
+            r1, r2 = int(r1_s) - 1, int(r2_s) - 1
+            if not (0 <= r1 < MAX_SHEET_ROWS and 0 <= r2 < MAX_SHEET_ROWS):
+                return None
+            if axis != "row":
+                return None
+            res = _adj_range_pair(r1, r2)
+            if res is None:
+                return "#REF!"
+            nr1, nr2 = res
+            if not (0 <= nr1 < MAX_SHEET_ROWS and 0 <= nr2 < MAX_SHEET_ROWS):
+                return None
+            return f"{'$' if ar1 else ''}{nr1 + 1}:{'$' if ar2 else ''}{nr2 + 1}"
+
+        # 4. Single cell ref: [$]C[$]R
+        ac, col_s, ar, row_s = groups[16], groups[17], groups[18], groups[19]
+        c, r = col_letter_to_index(col_s), int(row_s) - 1
+        if not _is_valid_sheet_coord(r, c):
+            return None
+        if axis == "row":
+            nr = _adj_single(r)
+            if nr is None:
+                return "#REF!"
+            nc = c
+        else:
+            nc = _adj_single(c)
+            if nc is None:
+                return "#REF!"
+            nr = r
+        if not _is_valid_sheet_coord(nr, nc):
+            return "#REF!"
+        return f"{'$' if ac else ''}{col_index_to_letter(nc)}{'$' if ar else ''}{nr + 1}"
+    except Exception:
+        return None
+
+
+def _adjust_formula_for_structural_edit(formula: str, axis: str, boundary: int, delta: int) -> str:
+    """Adjust local formula references for row/col insert or delete, skipping sheet-qualified refs."""
+    if not formula or not formula.startswith("=") or delta == 0:
+        return formula
+
+    def _repl(m):
+        shifted = _shift_structural_ref_groups(m.groups(), axis, boundary, delta)
+        return shifted if shifted is not None else m.group(0)
 
     pattern = re.compile(
-        r'(?<![A-Za-z0-9_])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*):(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
-        r'|(?<![A-Za-z0-9_])(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(])'
-        r'|(?<![A-Za-z0-9_])(\$?)([1-9][0-9]*):(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
-        r'|(?<![A-Za-z0-9_])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
+        r'(?<![A-Za-z0-9_!:])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*):(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
+        r'|(?<![A-Za-z0-9_!:])(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(])'
+        r'|(?<![A-Za-z0-9_!:])(\$?)([1-9][0-9]*):(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
+        r'|(?<![A-Za-z0-9_!:])(\$?)([A-Za-z]{1,3})(\$?)([1-9][0-9]*)(?![A-Za-z0-9_(])'
     )
     return _transform_outside_strings(formula, pattern, _repl)
+
+
+def adjust_formula_for_other_sheet_edit(
+    formula: str, edited_sheet: str, axis: str, boundary: int, delta: int
+) -> str:
+    """Shift only references prefixed by edited_sheet! or 'edited_sheet'! for cross-sheet structural edits."""
+    if not formula or not formula.startswith("=") or delta == 0 or not edited_sheet:
+        return formula
+
+    def _repl(m):
+        if m.group(1) is not None:
+            return m.group(1)
+        q = m.group("quoted")
+        b = m.group("bare")
+        raw_name = q[1:-1].replace("''", "'") if q is not None else b
+        if not raw_name or raw_name.casefold() != edited_sheet.casefold():
+            return m.group(0)
+        prefix = f"{q if q is not None else b}!"
+        shifted = _shift_structural_ref_groups(m.groups()[3:], axis, boundary, delta)
+        if shifted is None:
+            return m.group(0)
+        return f"{prefix}{shifted}"
+
+    pattern = re.compile(
+        r'("(?:""|[^"])*")'
+        r"|(?<![A-Za-z0-9_.\]])(?:(?P<quoted>'(?:''|[^'])+')|(?P<bare>[A-Za-z0-9_.]+))!(?:"
+        + _STRUCTURAL_REF_BODY
+        + r")"
+    )
+    return pattern.sub(_repl, formula)
+
+
+def _skip_excel_quoted_literal(s: str, start: int) -> int:
+    """Return index immediately after an Excel doubled-quote string literal starting at start."""
+    quote = s[start]
+    i = start + 1
+    n = len(s)
+    while i < n:
+        if s[i] == quote:
+            if i + 1 < n and s[i + 1] == quote:
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
 
 
 def _rewrite_trailing_percents(chunk: str) -> str:
@@ -523,16 +588,7 @@ def _rewrite_trailing_percents(chunk: str) -> str:
     while i < len(s):
         ch = s[i]
         if ch in ("'", '"'):
-            quote = ch
-            i += 1
-            while i < len(s):
-                if s[i] == "\\":
-                    i += 2
-                    continue
-                if s[i] == quote:
-                    i += 1
-                    break
-                i += 1
+            i = _skip_excel_quoted_literal(s, i)
             continue
         if ch == "%":
             start_idx = None
@@ -576,16 +632,7 @@ def _wrap_unary_minus_before_pow(chunk: str) -> str:
     while i < len(s):
         ch = s[i]
         if ch in ("'", '"'):
-            quote = ch
-            i += 1
-            while i < len(s):
-                if s[i] == "\\":
-                    i += 2
-                    continue
-                if s[i] == quote:
-                    i += 1
-                    break
-                i += 1
+            i = _skip_excel_quoted_literal(s, i)
             continue
         if ch == "-":
             p = i - 1
@@ -606,15 +653,8 @@ def _wrap_unary_minus_before_pow(chunk: str) -> str:
                 k = j
                 while k < len(s):
                     if s[k] in ("'", '"'):
-                        q = s[k]
-                        k += 1
-                        while k < len(s):
-                            if s[k] == "\\":
-                                k += 2
-                                continue
-                            if s[k] == q:
-                                break
-                            k += 1
+                        k = _skip_excel_quoted_literal(s, k)
+                        continue
                     elif s[k] == "(":
                         depth += 1
                     elif s[k] == ")":
@@ -635,15 +675,8 @@ def _wrap_unary_minus_before_pow(chunk: str) -> str:
                     m_idx = k_ws
                     while m_idx < len(s):
                         if s[m_idx] in ("'", '"'):
-                            q = s[m_idx]
-                            m_idx += 1
-                            while m_idx < len(s):
-                                if s[m_idx] == "\\":
-                                    m_idx += 2
-                                    continue
-                                if s[m_idx] == q:
-                                    break
-                                m_idx += 1
+                            m_idx = _skip_excel_quoted_literal(s, m_idx)
+                            continue
                         elif s[m_idx] == "(":
                             depth += 1
                         elif s[m_idx] == ")":
@@ -703,9 +736,9 @@ def preprocess_excel_formula(expr: str) -> str:
         r"|\$?([A-Za-z]{1,3})\$?([1-9][0-9]*))(?![A-Za-z0-9_(])"
     )
     xsheet_pat = re.compile(
-        r'("(?:\\.|[^"\\])*")'
+        r'("(?:""|[^"])*")'
         + r"|'((?:''|[^'])+)'!" + _ref_body
-        + r"|('(?:\\.|[^'\\])*')"
+        + r"|('(?:\'\'|[^\'])*')"
         + r"|(?<![A-Za-z0-9_'])([A-Za-z_][A-Za-z0-9_.]*)!" + _ref_body
     )
 
@@ -732,6 +765,14 @@ def preprocess_excel_formula(expr: str) -> str:
         return _format_xsheet(m.group(14), 15, m)
 
     def _process_refs_and_errors(chunk: str) -> str:
+        # 0b. Strip _xlfn. / _xlfn._xlws. prefixes on Excel function names
+        chunk = re.sub(
+            r"(?<![A-Za-z0-9_])_xlfn\.(?:_xlws\.)?(?=[A-Za-z_])",
+            "",
+            chunk,
+            flags=re.IGNORECASE,
+        )
+
         # 1a. Bounded cell ranges $A$1:$B$10 -> _RANGE_('A1', 'B10')
         range_pat = re.compile(r"(?<![A-Za-z0-9_])(\$?[A-Za-z]{1,3}\$?[1-9][0-9]*):(\$?[A-Za-z]{1,3}\$?[1-9][0-9]*)(?![A-Za-z0-9_(])")
         def _range_repl(m):
@@ -773,7 +814,7 @@ def preprocess_excel_formula(expr: str) -> str:
         chunk = re.sub(r'(?<![<>!=])=(?![=])', '==', chunk)
         return chunk
 
-    quote_pat = re.compile(r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')')
+    quote_pat = re.compile(r'("(?:""|[^"])*"|\'(?:\'\'|[^\'])*\')')
 
     def _map_unquoted(text: str, fn: Callable[[str], str]) -> str:
         parts = []
@@ -792,7 +833,13 @@ def preprocess_excel_formula(expr: str) -> str:
     # Steps 4-5: Rewrite trailing % and unary minus before ^ (helpers skip quoted literals internally)
     step4_5 = _wrap_unary_minus_before_pow(_rewrite_trailing_percents(step1_3))
     # Steps 6-8: Rewrite operators outside quotes
-    return _map_unquoted(step4_5, _process_ops)
+    step6_8 = _map_unquoted(step4_5, _process_ops)
+    # Step 9: Convert Excel double-quoted strings ("a""b", "C:\temp\") into Python AST-safe strings
+    return re.sub(
+        r'"(?:""|[^"])*"',
+        lambda m: json.dumps(m.group(0)[1:-1].replace('""', '"')),
+        step6_8,
+    )
 
 
 class ToolTip:
@@ -1068,10 +1115,44 @@ class FormulaEngine:
             "SUBSTITUTE": self._fn_substitute,
             "SPARKLINE": self._fn_sparkline,
             "AVERAGEIF": self._fn_averageif,
+            "AVERAGEIFS": self._fn_averageifs,
+            "SUMPRODUCT": self._fn_sumproduct,
+            "COUNTBLANK": self._fn_countblank,
+            "IFS": self._fn_ifs,
+            "SWITCH": self._fn_switch,
+            "PROPER": self._fn_proper,
+            "TEXTJOIN": self._fn_textjoin,
+            "SEARCH": self._fn_search,
+            "VALUE": self._fn_value,
+            "LARGE": self._fn_large,
+            "SMALL": self._fn_small,
+            "RANK": self._fn_rank,
+            "FLOOR": self._fn_floor,
+            "CEILING": self._fn_ceiling,
+            "ROW": self._fn_row,
+            "COLUMN": self._fn_column,
             "VLOOKUP": self._fn_vlookup,
+            "HLOOKUP": self._fn_hlookup,
             "XLOOKUP": self._fn_xlookup,
             "INDEX": self._fn_index,
             "MATCH": self._fn_match,
+            "PMT": self._fn_pmt,
+            "DATE": self._fn_date,
+            "TODAY": self._fn_today,
+            "NOW": self._fn_now,
+            "YEAR": self._fn_year,
+            "MONTH": self._fn_month,
+            "DAY": self._fn_day,
+            "DAYS": self._fn_days,
+            "DATEDIF": self._fn_datedif,
+            "WEEKDAY": self._fn_weekday,
+            "EDATE": self._fn_edate,
+            "EOMONTH": self._fn_eomonth,
+            "TIME": self._fn_time,
+            "HOUR": self._fn_hour,
+            "MINUTE": self._fn_minute,
+            "SECOND": self._fn_second,
+            "DATEVALUE": self._fn_datevalue,
         }
 
     # -------------------------------------------------------------------------
@@ -1099,10 +1180,13 @@ class FormulaEngine:
 
     @staticmethod
     def _parse_numeric_str(raw_str: str) -> Optional[float]:
-        """Parse numeric string (handling $, commas, and trailing %) into a finite float."""
+        """Parse numeric string (handling $, €, £, ¥, commas, and trailing %) into a finite float."""
         if "_" in raw_str:
             return None
-        s = raw_str.strip().replace("$", "").replace(",", "")
+        s = raw_str.strip()
+        for sym in ("$", "€", "£", "¥", ","):
+            s = s.replace(sym, "")
+        s = s.strip()
         if not s:
             return None
         is_pct = s.endswith("%")
@@ -1296,7 +1380,7 @@ class FormulaEngine:
         num = self._to_scalar_number(val)
         if num is None:
             return self.ERROR_VALUE
-        return int(num)
+        return math.floor(num)
 
     def _fn_product(self, *args) -> Union[float, str]:
         err = self._find_first_error(args)
@@ -1367,7 +1451,10 @@ class FormulaEngine:
         if isinstance(val, str):
             if "_" in val:
                 return None
-            s = val.strip().replace("$", "").replace(",", "")
+            s = val.strip()
+            for sym in ("$", "€", "£", "¥", ","):
+                s = s.replace(sym, "")
+            s = s.strip()
             if not s:
                 return None
             try:
@@ -1563,7 +1650,7 @@ class FormulaEngine:
         return str(s).lower() if s is not None else ""
 
     def _fn_trim(self, s: Any) -> str:
-        return str(s).strip() if s is not None else ""
+        return "" if s is None or s is _BLANK else " ".join(str(s).split())
 
     def _fn_left(self, s: Any, n: Any = 1) -> str:
         try:
@@ -1836,6 +1923,547 @@ class FormulaEngine:
 
         return if_not_found if if_not_found is not None else self.ERROR_NA
 
+    def _fn_hlookup(self, lookup_val: Any, cell_range: Any, row_idx: Any, range_lookup: Any = False) -> Any:
+        if not hasattr(cell_range, "matrix"):
+            return self.ERROR_REF
+        matrix = cell_range.matrix
+        if not matrix or not matrix[0]:
+            return self.ERROR_NA
+        try:
+            row_target = int(float(self._to_numbers(row_idx)[0])) - 1
+        except Exception:
+            return self.ERROR_VALUE
+        if row_target < 0:
+            return self.ERROR_VALUE
+
+        approx = self._is_truthy(range_lookup)
+        header_row = matrix[0]
+        if not approx:
+            for col_i, header_val in enumerate(header_row):
+                if self._values_equal_excel(header_val, lookup_val, allow_wildcards=True):
+                    if row_target < len(matrix) and col_i < len(matrix[row_target]):
+                        return matrix[row_target][col_i]
+                    return self.ERROR_REF
+            return self.ERROR_NA
+
+        l_num = self._try_parse_number(lookup_val)
+        best_col: Optional[int] = None
+        for col_i, header_val in enumerate(header_row):
+            if header_val == "" or header_val is _BLANK:
+                continue
+            r_num = self._try_parse_number(header_val)
+            if l_num is not None and r_num is not None:
+                if r_num <= l_num:
+                    best_col = col_i
+                else:
+                    break
+            elif l_num is None and r_num is None:
+                if str(header_val).strip().lower() <= str(lookup_val).strip().lower():
+                    best_col = col_i
+                else:
+                    break
+        if best_col is not None:
+            if row_target < len(matrix) and best_col < len(matrix[row_target]):
+                return matrix[row_target][best_col]
+            return self.ERROR_REF
+        return self.ERROR_NA
+
+    def _fn_averageifs(self, avg_range: Any, *args) -> Union[float, str]:
+        if len(args) < 2 or len(args) % 2 != 0:
+            return self.ERROR_VALUE
+        a_vals = self._flatten_values(avg_range)
+        pairs = [(self._flatten_values(args[i]), args[i + 1]) for i in range(0, len(args), 2)]
+        matching_nums = []
+        for i, av in enumerate(a_vals):
+            if all(i < len(cr) and self._matches_criteria(cr[i], crit) for cr, crit in pairs):
+                num = self._try_parse_number(av)
+                if num is not None:
+                    matching_nums.append(num)
+        if not matching_nums:
+            return self.ERROR_DIV_ZERO
+        return sum(matching_nums) / len(matching_nums)
+
+    def _fn_sumproduct(self, *args) -> Union[float, str]:
+        if not args:
+            return self.ERROR_VALUE
+        err = self._find_first_error(args)
+        if err is not None:
+            return err
+        matrices: List[List[List[Any]]] = []
+        for arg in args:
+            if hasattr(arg, "matrix"):
+                mat = arg.matrix
+            elif isinstance(arg, (list, tuple)):
+                mat = [list(arg)]
+            else:
+                mat = [[arg]]
+            if not mat or not mat[0]:
+                return self.ERROR_VALUE
+            matrices.append(mat)
+        rows, cols = len(matrices[0]), len(matrices[0][0])
+        for mat in matrices[1:]:
+            if len(mat) != rows or any(len(row) != cols for row in mat):
+                return self.ERROR_VALUE
+        total = 0.0
+        for r in range(rows):
+            for c in range(cols):
+                prod = 1.0
+                for mat in matrices:
+                    v = mat[r][c]
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        num = float(v)
+                        prod *= num if math.isfinite(num) else 0.0
+                    else:
+                        prod *= 0.0
+                total += prod
+        return total if math.isfinite(total) else self.ERROR_VALUE
+
+    def _fn_countblank(self, cell_range: Any) -> int:
+        flat = self._flatten_values(cell_range)
+        return sum(1 for x in flat if x is None or x is _BLANK or x == "")
+
+    def _fn_ifs(self, *args) -> Any:
+        if len(args) < 2 or len(args) % 2 != 0:
+            return self.ERROR_VALUE
+        for i in range(0, len(args), 2):
+            if self._is_truthy(args[i]):
+                return "" if args[i + 1] is _BLANK else args[i + 1]
+        return self.ERROR_NA
+
+    def _fn_switch(self, *args) -> Any:
+        if len(args) < 3:
+            return self.ERROR_VALUE
+        target = args[0]
+        rest = args[1:]
+        i = 0
+        while i + 1 < len(rest):
+            if self._values_equal_excel(target, rest[i], allow_wildcards=False):
+                return "" if rest[i + 1] is _BLANK else rest[i + 1]
+            i += 2
+        if len(rest) % 2 == 1:
+            return "" if rest[-1] is _BLANK else rest[-1]
+        return self.ERROR_NA
+
+    def _fn_proper(self, s: Any) -> str:
+        return "" if s is None or s is _BLANK else str(s).title()
+
+    def _fn_textjoin(self, delimiter: Any, ignore_empty: Any, *args) -> str:
+        delim = "" if delimiter is None or delimiter is _BLANK else str(delimiter)
+        ignore = self._is_truthy(ignore_empty)
+        parts: List[str] = []
+        for item in self._flatten_values(args):
+            if item is None or item is _BLANK or item == "":
+                if not ignore:
+                    parts.append("")
+            else:
+                parts.append(str(item))
+        return delim.join(parts)
+
+    @staticmethod
+    def _excel_search_regex(pattern: str) -> re.Pattern:
+        out: List[str] = []
+        i = 0
+        n = len(pattern)
+        while i < n:
+            ch = pattern[i]
+            if ch == "~" and i + 1 < n:
+                out.append(re.escape(pattern[i + 1]))
+                i += 2
+            elif ch == "*":
+                out.append(".*?")
+                i += 1
+            elif ch == "?":
+                out.append(".")
+                i += 1
+            else:
+                out.append(re.escape(ch))
+                i += 1
+        return re.compile("".join(out), re.IGNORECASE | re.DOTALL)
+
+    def _fn_search(self, find_text: Any, within_text: Any, start_num: Any = 1) -> Union[int, str]:
+        try:
+            start = int(float(self._to_numbers(start_num)[0])) - 1
+        except Exception:
+            return self.ERROR_VALUE
+        within_str = "" if within_text is None or within_text is _BLANK else str(within_text)
+        find_str = "" if find_text is None or find_text is _BLANK else str(find_text)
+        if start < 0 or start > len(within_str):
+            return self.ERROR_VALUE
+        if find_str == "":
+            return start + 1
+        if "*" in find_str or "?" in find_str or "~" in find_str:
+            m = self._excel_search_regex(find_str).search(within_str, start)
+            return (m.start() + 1) if m else self.ERROR_VALUE
+        pos = within_str.lower().find(find_str.lower(), start)
+        return (pos + 1) if pos >= 0 else self.ERROR_VALUE
+
+    def _fn_value(self, val: Any) -> Union[float, str]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val) if math.isfinite(val) else self.ERROR_VALUE
+        if isinstance(val, str):
+            num = self._parse_numeric_str(val)
+            if num is not None:
+                return num
+            dt = self._parse_date_arg(val, allow_numeric=False)
+            if dt is not None:
+                return self._datetime_to_serial(dt)
+        return self.ERROR_VALUE
+
+    def _fn_large(self, array: Any, k: Any) -> Union[float, str]:
+        nums = sorted(self._to_numbers(array))
+        k_num = self._to_scalar_number(k)
+        if k_num is None:
+            return self.ERROR_VALUE
+        k_int = int(k_num)
+        if k_int < 1 or k_int > len(nums):
+            return self.ERROR_VALUE
+        return nums[-k_int]
+
+    def _fn_small(self, array: Any, k: Any) -> Union[float, str]:
+        nums = sorted(self._to_numbers(array))
+        k_num = self._to_scalar_number(k)
+        if k_num is None:
+            return self.ERROR_VALUE
+        k_int = int(k_num)
+        if k_int < 1 or k_int > len(nums):
+            return self.ERROR_VALUE
+        return nums[k_int - 1]
+
+    def _fn_rank(self, number: Any, ref: Any, order: Any = 0) -> Union[int, str]:
+        num = self._to_scalar_number(number)
+        nums = self._to_numbers(ref)
+        ord_num = self._to_scalar_number(order)
+        if num is None or ord_num is None or not any(x == num for x in nums):
+            return self.ERROR_NA
+        if int(ord_num) == 0:
+            return 1 + sum(1 for x in nums if x > num)
+        return 1 + sum(1 for x in nums if x < num)
+
+    def _fn_floor(self, number: Any, significance: Any) -> Union[float, str]:
+        n = self._to_scalar_number(number)
+        sig = self._to_scalar_number(significance)
+        if n is None or sig is None:
+            return self.ERROR_VALUE
+        if sig == 0:
+            return 0.0 if n == 0 else self.ERROR_DIV_ZERO
+        if n > 0 and sig < 0:
+            return self.ERROR_VALUE
+        try:
+            dn = decimal.Decimal(str(n))
+            ds = decimal.Decimal(str(sig))
+            res = float(math.floor(dn / ds) * ds)
+            return res if math.isfinite(res) else self.ERROR_VALUE
+        except Exception:
+            return self.ERROR_VALUE
+
+    def _fn_ceiling(self, number: Any, significance: Any) -> Union[float, str]:
+        n = self._to_scalar_number(number)
+        sig = self._to_scalar_number(significance)
+        if n is None or sig is None:
+            return self.ERROR_VALUE
+        if n == 0 or sig == 0:
+            return 0.0
+        if n > 0 and sig < 0:
+            return self.ERROR_VALUE
+        try:
+            dn = decimal.Decimal(str(n))
+            ds = decimal.Decimal(str(sig))
+            res = float(math.ceil(dn / ds) * ds)
+            return res if math.isfinite(res) else self.ERROR_VALUE
+        except Exception:
+            return self.ERROR_VALUE
+
+    def _fn_row(self, ref: Any = None) -> Union[int, str]:
+        if isinstance(ref, CellRange):
+            return ref.r1 + 1
+        return self.ERROR_VALUE
+
+    def _fn_column(self, ref: Any = None) -> Union[int, str]:
+        if isinstance(ref, CellRange):
+            return ref.c1 + 1
+        return self.ERROR_VALUE
+
+    def _fn_pmt(self, rate: Any, nper: Any, pv: Any, fv: Any = 0, pmt_type: Any = 0) -> Union[float, str]:
+        r = self._to_scalar_number(rate)
+        n = self._to_scalar_number(nper)
+        p = self._to_scalar_number(pv)
+        f = self._to_scalar_number(fv)
+        t = self._to_scalar_number(pmt_type)
+        if r is None or n is None or p is None or f is None or t is None or n == 0:
+            return self.ERROR_VALUE
+        t_flag = 1.0 if t != 0 else 0.0
+        if r == 0:
+            res = -(p + f) / n
+            return res if math.isfinite(res) else self.ERROR_VALUE
+        if 1.0 + r == 0.0:
+            return self.ERROR_VALUE
+        try:
+            pvif = self._safe_pow(1.0 + r, n)
+            if isinstance(pvif, str):
+                return pvif
+            denom = (1.0 + r * t_flag) * (pvif - 1.0)
+            if denom == 0.0:
+                return self.ERROR_DIV_ZERO
+            res = -r * (p * pvif + f) / denom
+            return res if math.isfinite(res) else self.ERROR_VALUE
+        except Exception:
+            return self.ERROR_VALUE
+
+    # -------------------------------------------------------------------------
+    # Date & Time Helpers and Functions (Excel 1900 Serial System)
+    # -------------------------------------------------------------------------
+
+    _EXCEL_EPOCH_1900 = datetime.date(1899, 12, 30)
+    _EXCEL_PRE_MAR1_EPOCH = datetime.date(1899, 12, 31)
+    _EXCEL_MAR1_1900 = datetime.date(1900, 3, 1)
+    _DATE_STR_FORMATS = (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%m/%d/%Y",
+        "%m-%d-%Y",
+        "%d-%b-%Y",
+        "%d %b %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%m/%d/%y",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+    )
+    _TIME_STR_FORMATS = ("%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M:%S %p")
+
+    @classmethod
+    def _date_to_serial_int(cls, d: datetime.date) -> int:
+        base = cls._EXCEL_EPOCH_1900 if d >= cls._EXCEL_MAR1_1900 else cls._EXCEL_PRE_MAR1_EPOCH
+        return (d - base).days
+
+    @classmethod
+    def _datetime_to_serial(cls, dt: datetime.datetime) -> Union[int, float]:
+        days = cls._date_to_serial_int(dt.date())
+        frac = (dt.hour * 3600 + dt.minute * 60 + dt.second + dt.microsecond / 1_000_000.0) / 86400.0
+        if frac == 0.0:
+            return days
+        return float(days) + frac
+
+    @classmethod
+    def _serial_to_datetime(cls, serial: float) -> Optional[datetime.datetime]:
+        if not math.isfinite(serial) or serial < 0:
+            return None
+        int_part = int(math.floor(serial))
+        frac = serial - int_part
+        secs = round(frac * 86400.0)
+        if secs >= 86400:
+            int_part += 1
+            secs = 0
+        if int_part == 0:
+            d = cls._EXCEL_EPOCH_1900
+        elif int_part < 60:
+            d = cls._EXCEL_PRE_MAR1_EPOCH + datetime.timedelta(days=int_part)
+        elif int_part == 60:
+            d = datetime.date(1900, 2, 28)
+        else:
+            d = cls._EXCEL_EPOCH_1900 + datetime.timedelta(days=int_part)
+        return datetime.datetime.combine(d, datetime.time()) + datetime.timedelta(seconds=secs)
+
+    def _parse_date_arg(self, val: Any, allow_numeric: bool = True) -> Optional[datetime.datetime]:
+        if isinstance(val, datetime.datetime):
+            return val
+        if isinstance(val, datetime.date):
+            return datetime.datetime(val.year, val.month, val.day)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return self._serial_to_datetime(float(val)) if allow_numeric else None
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            if allow_numeric:
+                num = self._try_parse_number(s)
+                if num is not None:
+                    return self._serial_to_datetime(num)
+            try:
+                return datetime.datetime.fromisoformat(s)
+            except ValueError:
+                pass
+            for fmt in self._DATE_STR_FORMATS:
+                try:
+                    return datetime.datetime.strptime(s, fmt)
+                except ValueError:
+                    continue
+            for fmt in self._TIME_STR_FORMATS:
+                try:
+                    parsed = datetime.datetime.strptime(s, fmt)
+                    return datetime.datetime(1899, 12, 30, parsed.hour, parsed.minute, parsed.second)
+                except ValueError:
+                    continue
+        return None
+
+    @staticmethod
+    def _add_months_clamped(d: datetime.date, months: int) -> datetime.date:
+        total_months = d.year * 12 + (d.month - 1) + months
+        ny, nm_zero = divmod(total_months, 12)
+        nm = nm_zero + 1
+        max_day = calendar.monthrange(ny, nm)[1]
+        return datetime.date(ny, nm, min(d.day, max_day))
+
+    def _fn_date(self, year: Any, month: Any, day: Any) -> Union[int, str]:
+        yn = self._to_scalar_number(year)
+        mn = self._to_scalar_number(month)
+        dn = self._to_scalar_number(day)
+        if yn is None or mn is None or dn is None:
+            return self.ERROR_VALUE
+        y, m, d = int(yn), int(mn), int(dn)
+        if y < 0 or y >= 10000:
+            return self.ERROR_VALUE
+        if y < 1900:
+            y += 1900
+        try:
+            total_months = y * 12 + (m - 1)
+            ny, nm_zero = divmod(total_months, 12)
+            nm = nm_zero + 1
+            res = datetime.date(ny, nm, 1) + datetime.timedelta(days=d - 1)
+            if res < datetime.date(1900, 1, 1):
+                return self.ERROR_VALUE
+            return self._date_to_serial_int(res)
+        except Exception:
+            return self.ERROR_VALUE
+
+    def _fn_today(self) -> int:
+        return self._date_to_serial_int(datetime.date.today())
+
+    def _fn_now(self) -> Union[int, float]:
+        return self._datetime_to_serial(datetime.datetime.now())
+
+    def _fn_year(self, val: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(val)
+        return dt.year if dt is not None else self.ERROR_VALUE
+
+    def _fn_month(self, val: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(val)
+        return dt.month if dt is not None else self.ERROR_VALUE
+
+    def _fn_day(self, val: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(val)
+        return dt.day if dt is not None else self.ERROR_VALUE
+
+    def _fn_days(self, end_date: Any, start_date: Any) -> Union[int, str]:
+        edt = self._parse_date_arg(end_date)
+        sdt = self._parse_date_arg(start_date)
+        if edt is None or sdt is None:
+            return self.ERROR_VALUE
+        return (edt.date() - sdt.date()).days
+
+    def _fn_datedif(self, start_date: Any, end_date: Any, unit: Any) -> Union[int, str]:
+        sdt = self._parse_date_arg(start_date)
+        edt = self._parse_date_arg(end_date)
+        if sdt is None or edt is None:
+            return self.ERROR_VALUE
+        sd, ed = sdt.date(), edt.date()
+        if sd > ed:
+            return self.ERROR_VALUE
+        u = str(unit).strip().upper()
+        if u == "D":
+            return (ed - sd).days
+        if u == "M":
+            return (ed.year - sd.year) * 12 + (ed.month - sd.month) - (1 if ed.day < sd.day else 0)
+        if u == "Y":
+            return (ed.year - sd.year) - (1 if (ed.month, ed.day) < (sd.month, sd.day) else 0)
+        if u == "YM":
+            months = (ed.year - sd.year) * 12 + (ed.month - sd.month) - (1 if ed.day < sd.day else 0)
+            return months % 12
+        if u == "YD":
+            def _with_year(d: datetime.date, yr: int) -> datetime.date:
+                max_d = calendar.monthrange(yr, d.month)[1]
+                return datetime.date(yr, d.month, min(d.day, max_d))
+            cand = _with_year(sd, ed.year)
+            if cand > ed:
+                cand = _with_year(sd, ed.year - 1)
+            return (ed - cand).days
+        if u == "MD":
+            if ed.day >= sd.day:
+                return ed.day - sd.day
+            pm_y, pm_m = (ed.year - 1, 12) if ed.month == 1 else (ed.year, ed.month - 1)
+            pm_days = calendar.monthrange(pm_y, pm_m)[1]
+            return max(0, pm_days - sd.day) + ed.day
+        return self.ERROR_VALUE
+
+    def _fn_weekday(self, val: Any, return_type: Any = 1) -> Union[int, str]:
+        dt = self._parse_date_arg(val)
+        rt_num = self._to_scalar_number(return_type)
+        if dt is None or rt_num is None:
+            return self.ERROR_VALUE
+        rt = int(rt_num)
+        wd = dt.weekday()  # Mon=0 .. Sun=6
+        if rt in (1, 17):
+            return (wd + 1) % 7 + 1
+        if rt in (2, 11):
+            return wd + 1
+        if rt == 3:
+            return wd
+        if 12 <= rt <= 16:
+            offset = rt - 11
+            return (wd - offset) % 7 + 1
+        return self.ERROR_VALUE
+
+    def _fn_edate(self, start_date: Any, months: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(start_date)
+        m_num = self._to_scalar_number(months)
+        if dt is None or m_num is None:
+            return self.ERROR_VALUE
+        try:
+            new_d = self._add_months_clamped(dt.date(), int(m_num))
+            if new_d < datetime.date(1900, 1, 1):
+                return self.ERROR_VALUE
+            return self._date_to_serial_int(new_d)
+        except Exception:
+            return self.ERROR_VALUE
+
+    def _fn_eomonth(self, start_date: Any, months: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(start_date)
+        m_num = self._to_scalar_number(months)
+        if dt is None or m_num is None:
+            return self.ERROR_VALUE
+        try:
+            shifted = self._add_months_clamped(dt.date(), int(m_num))
+            last_day = calendar.monthrange(shifted.year, shifted.month)[1]
+            new_d = datetime.date(shifted.year, shifted.month, last_day)
+            if new_d < datetime.date(1900, 1, 1):
+                return self.ERROR_VALUE
+            return self._date_to_serial_int(new_d)
+        except Exception:
+            return self.ERROR_VALUE
+
+    def _fn_time(self, hour: Any, minute: Any, second: Any) -> Union[float, str]:
+        h = self._to_scalar_number(hour)
+        m = self._to_scalar_number(minute)
+        s = self._to_scalar_number(second)
+        if h is None or m is None or s is None:
+            return self.ERROR_VALUE
+        total_sec = int(h) * 3600 + int(m) * 60 + int(s)
+        if total_sec < 0:
+            return self.ERROR_VALUE
+        return (total_sec % 86400) / 86400.0
+
+    def _fn_hour(self, val: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(val)
+        return dt.hour if dt is not None else self.ERROR_VALUE
+
+    def _fn_minute(self, val: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(val)
+        return dt.minute if dt is not None else self.ERROR_VALUE
+
+    def _fn_second(self, val: Any) -> Union[int, str]:
+        dt = self._parse_date_arg(val)
+        return dt.second if dt is not None else self.ERROR_VALUE
+
+    def _fn_datevalue(self, date_text: Any) -> Union[int, str]:
+        if not isinstance(date_text, str):
+            return self.ERROR_VALUE
+        dt = self._parse_date_arg(date_text, allow_numeric=False)
+        if dt is None or dt.date() < datetime.date(1900, 1, 1):
+            return self.ERROR_VALUE
+        return self._date_to_serial_int(dt.date())
+
     # -------------------------------------------------------------------------
     # Evaluation Core
     # -------------------------------------------------------------------------
@@ -2013,7 +2641,13 @@ class FormulaEngine:
             if raw_str == "":
                 return ""
             val: Any = raw
-            if "_" not in raw_str:
+            if isinstance(raw, bool):
+                val = raw
+            elif raw_str.strip().upper() == "TRUE":
+                val = True
+            elif raw_str.strip().upper() == "FALSE":
+                val = False
+            elif "_" not in raw_str:
                 try:
                     # Parse integer, decimal, or finite scientific notation (e.g. 1e5)
                     if "." in raw_str or "e" in raw_str.lower():
@@ -2270,8 +2904,16 @@ class FormulaEngine:
             return True
 
         elif isinstance(node, ast.Call):
+            func_name: Optional[str] = None
             if isinstance(node.func, ast.Name):
                 func_name = node.func.id.upper()
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id.upper() == "_XLFN"
+            ):
+                func_name = node.func.attr.upper()
+            if func_name is not None:
                 # Internal Range Constructors
                 if func_name == "_RANGE_":
                     if len(node.args) < 2:
@@ -2483,6 +3125,70 @@ class FormulaEngine:
                             if (not is_and) and truthy:
                                 return True
                     return saw_value if is_and else False
+
+                if func_name == "IFS":
+                    if len(node.args) < 2 or len(node.args) % 2 != 0:
+                        return self.ERROR_VALUE
+                    for idx in range(0, len(node.args), 2):
+                        cond_val = self._eval_ast_node(node.args[idx], cur_r, cur_c)
+                        if isinstance(cond_val, str) and cond_val in self._ALL_ERRORS:
+                            return cond_val
+                        if self._is_truthy(cond_val):
+                            res = self._eval_ast_node(node.args[idx + 1], cur_r, cur_c)
+                            return "" if res is _BLANK else res
+                    return self.ERROR_NA
+
+                if func_name == "SWITCH":
+                    if len(node.args) < 3:
+                        return self.ERROR_VALUE
+                    target_val = self._eval_ast_node(node.args[0], cur_r, cur_c)
+                    if isinstance(target_val, str) and target_val in self._ALL_ERRORS:
+                        return target_val
+                    rest_args = node.args[1:]
+                    idx = 0
+                    while idx + 1 < len(rest_args):
+                        cand_val = self._eval_ast_node(rest_args[idx], cur_r, cur_c)
+                        if isinstance(cand_val, str) and cand_val in self._ALL_ERRORS:
+                            return cand_val
+                        if self._values_equal_excel(target_val, cand_val, allow_wildcards=False):
+                            res = self._eval_ast_node(rest_args[idx + 1], cur_r, cur_c)
+                            return "" if res is _BLANK else res
+                        idx += 2
+                    if len(rest_args) % 2 == 1:
+                        res = self._eval_ast_node(rest_args[-1], cur_r, cur_c)
+                        return "" if res is _BLANK else res
+                    return self.ERROR_NA
+
+                if func_name in ("ROW", "COLUMN"):
+                    if not node.args:
+                        return (cur_r + 1) if func_name == "ROW" else (cur_c + 1)
+                    if len(node.args) > 1:
+                        return self.ERROR_VALUE
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Name):
+                        pos = parse_cell_ref(arg0.id)
+                        if pos is not None:
+                            return (pos[0] + 1) if func_name == "ROW" else (pos[1] + 1)
+                        return self.ERROR_VALUE
+                    if (
+                        isinstance(arg0, ast.Call)
+                        and isinstance(arg0.func, ast.Name)
+                        and arg0.func.id.upper() == "_XSHEET_CELL_"
+                        and len(arg0.args) >= 2
+                    ):
+                        ref_str = self._eval_ast_node(arg0.args[1], cur_r, cur_c)
+                        if isinstance(ref_str, str) and ref_str in self._ALL_ERRORS:
+                            return ref_str
+                        pos = parse_cell_ref(str(ref_str))
+                        if pos is not None:
+                            return (pos[0] + 1) if func_name == "ROW" else (pos[1] + 1)
+                        return self.ERROR_REF
+                    val = self._eval_ast_node(arg0, cur_r, cur_c)
+                    if isinstance(val, str) and val in self._ALL_ERRORS:
+                        return val
+                    if isinstance(val, CellRange):
+                        return (val.r1 + 1) if func_name == "ROW" else (val.c1 + 1)
+                    return self.ERROR_VALUE
 
                 # Standard Eager Functions
                 raw_args = [self._eval_ast_node(arg, cur_r, cur_c) for arg in node.args]

@@ -1807,6 +1807,17 @@ class WordRibbon(QWidget):
         grp_align.body_layout.addWidget(self._sheet_align_right_btn)
 
         self._sheet_align_left_btn.setChecked(True)
+
+        self._sheet_wrap_btn = self._make_compact_btn(
+            "Wrap Text",
+            "",
+            "Wrap long text onto multiple lines in selected cells",
+            checkable=True,
+        )
+        self._sheet_wrap_btn.clicked.connect(
+            lambda checked: self.actionTriggered.emit("sheet_toggle_wrap", bool(checked))
+        )
+        grp_align.body_layout.addWidget(self._sheet_wrap_btn)
         lay.addWidget(grp_align)
 
         # Group 4: Number
@@ -1975,14 +1986,37 @@ class WordRibbon(QWidget):
         # Group 3: View & Freeze
         grp_vf = _RibbonGroup("View & Freeze", page, horizontal=True)
         self._sheet_freeze_btn = self._make_large_btn(
-            "Freeze\nTop Row",
+            "Freeze\nPanes ▾",
             "freeze_row",
-            "Freeze or unfreeze the top header row",
+            "Freeze top row, first column, or panes at selection",
             checkable=True,
+            popup_mode=QToolButton.ToolButtonPopupMode.MenuButtonPopup,
         )
         self._sheet_freeze_btn.clicked.connect(
             lambda checked: self.actionTriggered.emit("sheet_freeze_top_row", bool(checked))
         )
+        freeze_menu = QMenu(self._sheet_freeze_btn)
+        freeze_menu.setToolTipsVisible(True)
+        self._sheet_freeze_top_act = freeze_menu.addAction(
+            "Freeze Top Row",
+            lambda checked: self.actionTriggered.emit("sheet_freeze_top_row", bool(checked)),
+        )
+        self._sheet_freeze_top_act.setCheckable(True)
+        self._sheet_freeze_col_act = freeze_menu.addAction(
+            "Freeze First Column",
+            lambda checked: self.actionTriggered.emit("sheet_freeze_first_col", bool(checked)),
+        )
+        self._sheet_freeze_col_act.setCheckable(True)
+        freeze_menu.addAction(
+            "Freeze Panes at Selection",
+            lambda: self.actionTriggered.emit("sheet_freeze_panes", None),
+        )
+        freeze_menu.addSeparator()
+        freeze_menu.addAction(
+            "Unfreeze Panes",
+            lambda: self.actionTriggered.emit("sheet_unfreeze_panes", None),
+        )
+        self._sheet_freeze_btn.setMenu(freeze_menu)
         grp_vf.body_layout.addWidget(self._sheet_freeze_btn)
 
         btn_reset_sizes = self._make_compact_btn(
@@ -2641,6 +2675,7 @@ class WordRibbon(QWidget):
             (self._sheet_bold_btn, "bold"),
             (self._sheet_italic_btn, "italic"),
             (self._sheet_underline_btn, "underline"),
+            (self._sheet_wrap_btn, "wrap"),
             (self._sheet_freeze_btn, "freezeTopRow"),
         ):
             if key in state:
@@ -2649,6 +2684,20 @@ class WordRibbon(QWidget):
                     btn.setChecked(bool(state.get(key, False)))
                 finally:
                     btn.blockSignals(False)
+
+        if "freezeTopRow" in state and hasattr(self, "_sheet_freeze_top_act"):
+            self._sheet_freeze_top_act.blockSignals(True)
+            try:
+                self._sheet_freeze_top_act.setChecked(bool(state.get("freezeTopRow", False)))
+            finally:
+                self._sheet_freeze_top_act.blockSignals(False)
+
+        if "freezeFirstCol" in state and hasattr(self, "_sheet_freeze_col_act"):
+            self._sheet_freeze_col_act.blockSignals(True)
+            try:
+                self._sheet_freeze_col_act.setChecked(bool(state.get("freezeFirstCol", False)))
+            finally:
+                self._sheet_freeze_col_act.blockSignals(False)
 
         if "align" in state:
             align = str(state.get("align") or "left").strip().lower()

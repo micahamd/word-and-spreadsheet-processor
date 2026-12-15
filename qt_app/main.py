@@ -1300,8 +1300,10 @@ class NoteProcessorWindow(QMainWindow):
             tab.activeSheetChanged.connect(_on_active_ws_changed)
         if hasattr(tab, "aiReferSelectionRequested"):
             tab.aiReferSelectionRequested.connect(
-                lambda ref_text, mode, t=tab: self._handle_sheet_ai_refer(t, ref_text, mode)
+                lambda mode, ref_text, t=tab: self._handle_sheet_ai_refer(t, ref_text, mode)
             )
+        if hasattr(tab, "_replace_shortcut"):
+            tab._replace_shortcut.setEnabled(False)
         if hasattr(tab, "zoomChanged"):
             tab.zoomChanged.connect(lambda pct, t=tab: self._on_sheet_zoom_changed(t, pct))
         s_zoom = max(50, min(200, int(self.settings.get("sheet_zoom_pct", 100))))
@@ -2302,6 +2304,8 @@ class NoteProcessorWindow(QMainWindow):
                 sheet.toggle_underline()
             elif cmd == "setTextAlign" and isinstance(args, dict):
                 sheet.set_alignment(str(args.get("align") or "left"))
+            elif cmd == "clearFormatting":
+                sheet.clear_formatting()
             return
 
         doc = self._current_word_tab()
@@ -2649,6 +2653,7 @@ class NoteProcessorWindow(QMainWindow):
             "sheet_cut": sheet._cut_selection,
             "sheet_copy": sheet._copy_selection,
             "sheet_paste": sheet._paste_clipboard,
+            "sheet_paste_values": sheet.paste_values_only,
             "sheet_clear_cells": sheet._clear_selected_cells,
             "sheet_toggle_bold": sheet.toggle_bold,
             "sheet_toggle_italic": sheet.toggle_italic,
@@ -2667,6 +2672,8 @@ class NoteProcessorWindow(QMainWindow):
             "sheet_delete_row": sheet.delete_selected_rows,
             "sheet_insert_col": sheet.insert_col_left,
             "sheet_delete_col": sheet.delete_selected_cols,
+            "sheet_fill_down": sheet.fill_down,
+            "sheet_fill_right": sheet.fill_right,
             "sheet_formula_sum": lambda: sheet.insert_quick_formula("SUM"),
             "sheet_formula_avg": lambda: sheet.insert_quick_formula("AVERAGE"),
             "sheet_formula_count": lambda: sheet.insert_quick_formula("COUNT"),
@@ -2676,6 +2683,8 @@ class NoteProcessorWindow(QMainWindow):
             "sheet_sort_za": lambda: sheet.sort_active_column(ascending=False),
             "sheet_autofit_cols": sheet.auto_fit_columns,
             "sheet_reset_sizes": sheet.reset_header_sizes,
+            "sheet_freeze_panes": sheet.freeze_panes_at_selection,
+            "sheet_unfreeze_panes": sheet.unfreeze_panes,
             "sheet_copy_markdown": sheet.copy_markdown_table,
             "save_as_xlsx": lambda: self._save_spreadsheet_as(sheet, ".xlsx"),
             "save_as_csv": lambda: self._save_spreadsheet_as(sheet, ".csv"),
@@ -2692,12 +2701,20 @@ class NoteProcessorWindow(QMainWindow):
         if action == "sheet_fill_color":
             sheet._apply_style("bg", str(payload).strip() if payload else None)
             return True
+        if action == "sheet_toggle_wrap":
+            flag = bool(payload) if payload is not None else None
+            sheet.toggle_wrap_text(flag)
+            return True
         if action == "sheet_insert_function_template":
             sheet.insert_quick_formula(str(payload or "IF"))
             return True
         if action == "sheet_freeze_top_row":
             flag = bool(payload) if payload is not None else None
             sheet.toggle_freeze_top_row(flag)
+            return True
+        if action == "sheet_freeze_first_col":
+            flag = bool(payload) if payload is not None else None
+            sheet.toggle_freeze_first_column(flag)
             return True
         if action == "sheet_ai_refer_selection":
             self._handle_sheet_ai_refer(sheet, sheet.get_ai_selection_reference_text("refer"), "refer")
@@ -3033,7 +3050,13 @@ class NoteProcessorWindow(QMainWindow):
                     CommandEntry("sheet.insert_row", "Insert Row Above", "Spreadsheet", "", lambda s=active_sheet: s.insert_row_above(), "add row"),
                     CommandEntry("sheet.insert_col", "Insert Column Left", "Spreadsheet", "", lambda s=active_sheet: s.insert_col_left(), "add column"),
                     CommandEntry("sheet.autofit", "Auto-Fit Columns", "Spreadsheet", "", lambda s=active_sheet: s.auto_fit_columns(), "width resize"),
+                    CommandEntry("sheet.wrap", "Toggle Wrap Text", "Spreadsheet", "", lambda s=active_sheet: s.toggle_wrap_text(), "wrap text multiline"),
+                    CommandEntry("sheet.fill_down", "Fill Down", "Spreadsheet", "Ctrl+D", lambda s=active_sheet: s.fill_down(), "fill copy down"),
+                    CommandEntry("sheet.fill_right", "Fill Right", "Spreadsheet", "Ctrl+R", lambda s=active_sheet: s.fill_right(), "fill copy right"),
                     CommandEntry("sheet.freeze", "Toggle Freeze Top Row", "Spreadsheet", "", lambda s=active_sheet: s.toggle_freeze_top_row(), "freeze header"),
+                    CommandEntry("sheet.freeze_col", "Toggle Freeze First Column", "Spreadsheet", "", lambda s=active_sheet: s.toggle_freeze_first_column(), "freeze column"),
+                    CommandEntry("sheet.freeze_panes", "Freeze Panes at Selection", "Spreadsheet", "", lambda s=active_sheet: s.freeze_panes_at_selection(), "freeze panes"),
+                    CommandEntry("sheet.unfreeze", "Unfreeze Panes", "Spreadsheet", "", lambda s=active_sheet: s.unfreeze_panes(), "unfreeze panes"),
                     CommandEntry("sheet.add_sheet", "Add Worksheet", "Spreadsheet", "", lambda s=active_sheet: s.add_sheet(), "new tab sheet worksheet"),
                     CommandEntry("sheet.charts", "Worksheet Charts", "Data", "", lambda: saved_charts(active_sheet), "edit plot graph"),
                     CommandEntry("sheet.chart", "Chart from Selection", "Data", "", lambda: show_chart(active_sheet), "plot graph bar line"),

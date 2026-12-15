@@ -3,24 +3,56 @@ import math
 from dataclasses import dataclass
 
 
+def _parse_numeric_entry(raw):
+    """Parse a numeric entry, allowing standard currency, comma, and percent formatting."""
+    s = str(raw).strip()
+    if not s or "_" in s:
+        return None
+    try:
+        val = float(s)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        pass
+    cleaned = s
+    for sym in ("$", "€", "£", "¥", ","):
+        cleaned = cleaned.replace(sym, "")
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return None
+    is_pct = cleaned.endswith("%")
+    if is_pct:
+        cleaned = cleaned[:-1].strip()
+        if not cleaned:
+            return None
+    try:
+        val = float(cleaned)
+        if is_pct:
+            val /= 100.0
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
 def invalid_entry(engine, updates):
     """Check the whole operation before accepting any edits."""
     from spreadsheet_tab import cell_to_ref
     for pos, raw in updates.items():
         limits = engine.cell_styles.get(pos, {}).get("number_range")
-        if not limits or not raw or raw == engine.raw_cells.get(pos):
+        if not limits or raw is None:
+            continue
+        s = str(raw).strip()
+        if not s or raw == engine.raw_cells.get(pos) or s.startswith("="):
             continue
         low, high = limits
-        try:
-            if low <= float(raw) <= high and math.isfinite(float(raw)):
-                continue
-        except (TypeError, ValueError):
-            pass
+        val = _parse_numeric_entry(s)
+        if val is not None and low <= val <= high:
+            continue
         return f"{cell_to_ref(*pos)} requires a number from {low:g} to {high:g} or a blank."
     return ""
 
 
-def write_rules(ws, styles):
+def write_rules(ws, styles, meta=None):
+    from copy import deepcopy
     from openpyxl.formatting.rule import CellIsRule
     from openpyxl.styles import PatternFill
     from openpyxl.worksheet.datavalidation import DataValidation
@@ -53,30 +85,58 @@ def write_rules(ws, styles):
             fill = PatternFill("solid", fgColor="FFFFE4A3")
             ws.conditional_formatting.add(refs, CellIsRule(operator="greaterThan",
                                                           formula=[str(value)], fill=fill))
+    if meta:
+        for dv in meta.get("other_data_validations", []) or []:
+            ws.add_data_validation(deepcopy(dv))
+        for sqref_str, rule in meta.get("other_conditional_formatting", []) or []:
+            if sqref_str:
+                ws.conditional_formatting.add(str(sqref_str), deepcopy(rule))
 
 
-def read_rules(ws, styles):
+def read_rules(ws, styles, meta=None):
+    from copy import deepcopy
+
     def apply(ranges, key, values):
         try:
             numbers = [float(x) for x in values]
         except (ValueError, TypeError):
-            return
+            return False
         if not all(math.isfinite(x) for x in numbers):
-            return
+            return False
+        applied = False
         for region in ranges:
             if region.size["rows"] * region.size["columns"] > 100000:
                 continue
             for r, c in region.cells:
-                styles.setdefault((r - 1, c - 1), {})[key] = numbers if len(numbers) == 2 else numbers[0]
+                styles.setdefault((r - 1, c - 1), {})[key] = list(numbers) if len(numbers) == 2 else numbers[0]
+                applied = True
+        return applied
 
-    for dv in ws.data_validations.dataValidation:
-        if dv.type == "decimal" and dv.operator == "between" and dv.allow_blank and dv.showErrorMessage:
-            apply(dv.sqref.ranges, "number_range", [dv.formula1, dv.formula2])
-    for group in ws.conditional_formatting:
+    dv_container = getattr(ws, "data_validations", None)
+    for dv in (getattr(dv_container, "dataValidation", None) or []):
+        ranges = getattr(getattr(dv, "sqref", None), "ranges", None) or []
+        recognized = False
+        if dv.type == "decimal" and dv.operator == "between" and dv.allow_blank and dv.showErrorMessage and ranges:
+            recognized = apply(ranges, "number_range", [dv.formula1, dv.formula2])
+        if not recognized and meta is not None:
+            meta.setdefault("other_data_validations", []).append(deepcopy(dv))
+
+    for group in (getattr(ws, "conditional_formatting", None) or []):
+        sqref = getattr(group, "sqref", None)
+        sqref_ranges = getattr(sqref, "ranges", None) or []
+        sqref_str = str(sqref) if sqref is not None else ""
         for rule in ws.conditional_formatting[group]:
-            if (rule.type == "cellIs" and rule.operator == "greaterThan" and len(rule.formula) == 1
-                    and rule.dxf and rule.dxf.fill and rule.dxf.fill.fgColor.rgb == "FFFFE4A3"):
-                apply(group.sqref.ranges, "highlight_above", rule.formula)
+            dxf = getattr(rule, "dxf", None)
+            fill = getattr(dxf, "fill", None) if dxf is not None else None
+            fg = getattr(fill, "fgColor", None) if fill is not None else None
+            fg_rgb = getattr(fg, "rgb", None) if fg is not None else None
+            recognized = False
+            if (rule.type == "cellIs" and rule.operator == "greaterThan"
+                    and len(getattr(rule, "formula", None) or ()) == 1
+                    and fg_rgb == "FFFFE4A3" and sqref_ranges):
+                recognized = apply(sqref_ranges, "highlight_above", rule.formula)
+            if not recognized and meta is not None:
+                meta.setdefault("other_conditional_formatting", []).append((sqref_str, deepcopy(rule)))
 
 
 @dataclass
@@ -120,12 +180,56 @@ def add_chart(ws, spec, index=0):
     from openpyxl.utils.cell import get_column_letter
     (r, c), (bottom, right) = spec["bounds"]
     chart = LineChart() if spec["kind"] == "Line" else BarChart()
-    chart.title = spec["title"]
+    if spec.get("title") is not None:
+        chart.title = spec["title"]
     chart.add_data(Reference(ws, min_col=c + 2, max_col=right + 1, min_row=r + 1,
                              max_row=bottom + 1), titles_from_data=True)
     chart.set_categories(Reference(ws, min_col=c + 1, min_row=r + 2, max_row=bottom + 1))
     anchor = spec.get("anchor") or f"{get_column_letter(min(16384, right + 3))}{r + 2 + 17 * index}"
     ws.add_chart(chart, anchor)
+
+
+def _cat_ref(cat):
+    """Extract the category formula reference from either numRef or strRef."""
+    if cat is None:
+        return None
+    for attr in ("numRef", "strRef"):
+        ref_obj = getattr(cat, attr, None)
+        formula = getattr(ref_obj, "f", None)
+        if formula:
+            return formula
+    return None
+
+
+def _extract_chart_title(title) -> str:
+    """Safely extract chart title text across untitled, rich-text, and formula titles."""
+    if title is None:
+        return ""
+    if isinstance(title, str):
+        return title
+    tx = getattr(title, "tx", None)
+    if tx is None:
+        return ""
+    rich = getattr(tx, "rich", None)
+    if rich is not None:
+        paragraphs = []
+        for p in (getattr(rich, "p", None) or []):
+            runs = [getattr(r, "t", None) for r in (getattr(p, "r", None) or [])]
+            text = "".join(t for t in runs if t is not None)
+            if text:
+                paragraphs.append(text)
+        if paragraphs:
+            return "\n".join(paragraphs)
+    str_ref = getattr(tx, "strRef", None)
+    if str_ref is not None:
+        str_cache = getattr(str_ref, "strCache", None)
+        pts = getattr(str_cache, "pt", None) or []
+        if pts and getattr(pts[0], "v", None) is not None:
+            return str(pts[0].v)
+        if getattr(str_ref, "f", None):
+            return str(str_ref.f)
+    v = getattr(tx, "v", None)
+    return str(v) if v is not None else ""
 
 
 def read_charts(ws, meta):
@@ -136,7 +240,7 @@ def read_charts(ws, meta):
     prefix = quote_sheetname(ws.title) + "!"
 
     def ref(formula):
-        if not formula.startswith(prefix):
+        if not isinstance(formula, str) or not formula.startswith(prefix):
             raise ValueError
         return range_boundaries(formula[len(prefix):])
 
@@ -146,18 +250,18 @@ def read_charts(ws, meta):
                 raise ValueError
             if isinstance(chart, BarChart) and chart.type != "col":
                 raise ValueError
-            left, first, _, bottom = ref(chart.series[0].cat.numRef.f)
+            left, first, _, bottom = ref(_cat_ref(chart.series[0].cat))
             if first < 2 or not 1 <= bottom - first < 500:
                 raise ValueError
             for offset, series in enumerate(chart.series, 1):
                 col = left + offset
                 if (ref(series.val.numRef.f) != (col, first, col, bottom)
                         or ref(series.tx.strRef.f) != (col, first - 1, col, first - 1)
-                        or ref(series.cat.numRef.f) != (left, first, left, bottom)):
+                        or ref(_cat_ref(series.cat)) != (left, first, left, bottom)):
                     raise ValueError
             origin = chart.anchor._from
             meta.setdefault("charts", []).append({
-                "title": chart.title.tx.rich.p[0].r[0].t,
+                "title": _extract_chart_title(getattr(chart, "title", None)),
                 "kind": "Column" if isinstance(chart, BarChart) else "Line",
                 "bounds": [[first - 2, left - 1], [bottom - 1, left + len(chart.series) - 1]],
                 "anchor": f"{get_column_letter(origin.col + 1)}{origin.row + 1}",

@@ -1,11 +1,14 @@
 """Headless spreadsheet I/O helpers reusing FormulaEngine and coordinate utilities."""
 
+import colorsys
 import csv
+import datetime
 import io
 import json
 import math
 import os
 import re
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -29,14 +32,84 @@ def _normalize_hex_color(val: Optional[str]) -> Optional[str]:
     return None
 
 
+_XLSX_INDEXED_COLORS: Tuple[str, ...] = (
+    '#000000', '#ffffff', '#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff', '#00ffff',
+    '#000000', '#ffffff', '#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff', '#00ffff',
+    '#800000', '#008000', '#000080', '#808000', '#800080', '#008080', '#c0c0c0', '#808080',
+    '#9999ff', '#993366', '#ffffcc', '#ccffff', '#660066', '#ff8080', '#0066cc', '#ccccff',
+    '#000080', '#ff00ff', '#ffff00', '#00ffff', '#800080', '#800000', '#008080', '#0000ff',
+    '#00ccff', '#ccffff', '#ccffcc', '#ffff99', '#99ccff', '#ff99cc', '#cc99ff', '#ffcc99',
+    '#3366ff', '#33cccc', '#99cc00', '#ffcc00', '#ff9900', '#ff6600', '#666699', '#969696',
+    '#003366', '#339966', '#003300', '#333300', '#993300', '#993366', '#333399', '#333333',
+)
+
+_OFFICE_THEME_PALETTE: Dict[int, str] = {
+    0: '#ffffff',
+    1: '#000000',
+    2: '#e7e6e6',
+    3: '#44546a',
+    4: '#4472c4',
+    5: '#ed7d31',
+    6: '#a5a5a5',
+    7: '#ffc000',
+    8: '#5b9bd5',
+    9: '#70ad47',
+}
+
+
+def _apply_office_tint(hex_color: str, tint: float) -> str:
+    """Apply OOXML luminance tint (-1.0..+1.0) to a '#rrggbb' color."""
+    if not tint:
+        return hex_color
+    t = max(-1.0, min(1.0, float(tint)))
+    r = int(hex_color[1:3], 16) / 255.0
+    g = int(hex_color[3:5], 16) / 255.0
+    b = int(hex_color[5:7], 16) / 255.0
+    h, lum, s = colorsys.rgb_to_hls(r, g, b)
+    if t < 0:
+        lum = lum * (1.0 + t)
+    else:
+        lum = lum * (1.0 - t) + t
+    lum = max(0.0, min(1.0, lum))
+    nr, ng, nb = colorsys.hls_to_rgb(h, lum, s)
+    ri = max(0, min(255, int(round(nr * 255.0))))
+    gi = max(0, min(255, int(round(ng * 255.0))))
+    bi = max(0, min(255, int(round(nb * 255.0))))
+    return f'#{ri:02x}{gi:02x}{bi:02x}'
+
+
 def _extract_xlsx_rgb(color_obj) -> Optional[str]:
-    if color_obj is None or getattr(color_obj, 'type', None) != 'rgb':
+    if color_obj is None:
         return None
-    rgb = str(getattr(color_obj, 'rgb', '') or '').strip()
-    if len(rgb) == 8 and rgb != '00000000':
-        return _normalize_hex_color('#' + rgb[2:])
-    if len(rgb) == 6:
-        return _normalize_hex_color('#' + rgb)
+    ctype = getattr(color_obj, 'type', None)
+    if ctype == 'rgb':
+        rgb = str(getattr(color_obj, 'rgb', '') or '').strip()
+        if len(rgb) == 8 and rgb != '00000000':
+            return _normalize_hex_color('#' + rgb[2:])
+        if len(rgb) == 6:
+            return _normalize_hex_color('#' + rgb)
+        return None
+    if ctype == 'indexed':
+        try:
+            idx = int(getattr(color_obj, 'indexed', -1))
+        except (TypeError, ValueError):
+            return None
+        if 0 <= idx < len(_XLSX_INDEXED_COLORS):
+            return _XLSX_INDEXED_COLORS[idx]
+        return None
+    if ctype == 'theme':
+        try:
+            theme_idx = int(getattr(color_obj, 'theme', -1))
+        except (TypeError, ValueError):
+            return None
+        base_hex = _OFFICE_THEME_PALETTE.get(theme_idx)
+        if not base_hex:
+            return None
+        try:
+            tint = float(getattr(color_obj, 'tint', 0.0) or 0.0)
+        except (TypeError, ValueError):
+            tint = 0.0
+        return _apply_office_tint(base_hex, tint)
     return None
 
 
@@ -168,13 +241,17 @@ def _read_openpyxl_worksheet(sheet: Any, st_mod: Any) -> Tuple[Any, Dict[str, An
                     cell_str = str(raw_cell_val)
                 if getattr(cell, 'data_type', None) == 's' and isinstance(raw_cell_val, str):
                     s_stripped = raw_cell_val.strip()
-                    if raw_cell_val.startswith(('=', "'")) or re.fullmatch(
-                        r'[+-]?0[0-9]+(?:\.[0-9]+)?', s_stripped
+                    if (
+                        raw_cell_val.startswith(('=', "'"))
+                        or re.fullmatch(r'[+-]?0[0-9]+(?:\.[0-9]+)?', s_stripped)
+                        or s_stripped.upper() in ('TRUE', 'FALSE')
                     ):
                         cell_str = "'" + raw_cell_val
                 engine.set_cell(r_idx, c_idx, cell_str)
                 # Retain original typed values only while the raw cell is unchanged.
-                if cell.data_type in ("b", "d", "s"):
+                if cell.data_type in ("b", "d", "s") or isinstance(
+                    raw_cell_val, (bool, datetime.date, datetime.datetime)
+                ):
                     meta.setdefault("xlsx_types", {})[(r_idx, c_idx)] = (
                         cell_str, raw_cell_val, cell.data_type, cell.number_format
                     )
@@ -208,21 +285,67 @@ def _read_openpyxl_worksheet(sheet: Any, st_mod: Any) -> Tuple[Any, Dict[str, An
                 if getattr(al, 'wrap_text', False):
                     st['wrap'] = True
             nf = str(getattr(cell, 'number_format', '') or '')
-            if '$' in nf:
+            if nf and nf.lower() != 'general':
+                meta.setdefault('raw_number_formats', {})[(r_idx, c_idx)] = nf
+            if any(sym in nf for sym in ('$', '€', '£', '¥')):
                 st['format'] = 'currency'
+                st['format_inferred'] = 'currency'
             elif '%' in nf:
                 st['format'] = 'percent'
+                st['format_inferred'] = 'percent'
             elif '0.00' in nf:
                 st['format'] = 'fixed2'
+                st['format_inferred'] = 'fixed2'
             if st:
                 engine.cell_styles[(r_idx, c_idx)] = st
 
+            border = getattr(cell, 'border', None)
+            if border is not None:
+                b_dict: Dict[str, Dict[str, Any]] = {}
+                for side in ('top', 'bottom', 'left', 'right'):
+                    side_obj = getattr(border, side, None)
+                    side_style = getattr(side_obj, 'style', None) if side_obj is not None else None
+                    if side_style:
+                        side_entry: Dict[str, Any] = {'style': str(side_style)}
+                        side_color = _extract_xlsx_rgb(getattr(side_obj, 'color', None))
+                        if side_color:
+                            side_entry['color'] = side_color
+                        b_dict[side] = side_entry
+                if b_dict:
+                    meta.setdefault('cell_borders', {})[(r_idx, c_idx)] = b_dict
+
+            comment = getattr(cell, 'comment', None)
+            if comment is not None:
+                meta.setdefault('comments', {})[(r_idx, c_idx)] = {
+                    'text': str(getattr(comment, 'text', '') or ''),
+                    'author': str(getattr(comment, 'author', '') or ''),
+                }
+
+            hl = getattr(cell, 'hyperlink', None)
+            if hl is not None:
+                target = getattr(hl, 'target', None) or getattr(hl, 'location', None)
+                if target:
+                    meta.setdefault('hyperlinks', {})[(r_idx, c_idx)] = {
+                        'target': str(target),
+                        'tooltip': str(getattr(hl, 'tooltip', '') or ''),
+                    }
+
+    hidden_cols: set = set()
     for col_key, dim in sheet.column_dimensions.items():
+        c_min = getattr(dim, 'min', None)
+        c_max = getattr(dim, 'max', None)
+        if getattr(dim, 'hidden', False):
+            if isinstance(c_min, int) and isinstance(c_max, int) and c_min >= 1 and c_max >= c_min:
+                for c_one in range(c_min, min(c_max + 1, c_min + 256)):
+                    hidden_cols.add(c_one - 1)
+            else:
+                try:
+                    hidden_cols.add(col_letter_to_index(str(col_key)))
+                except ValueError:
+                    pass
         if dim.width is None:
             continue
         px = max(36, min(600, int(round(float(dim.width) * 7.5))))
-        c_min = getattr(dim, 'min', None)
-        c_max = getattr(dim, 'max', None)
         if isinstance(c_min, int) and isinstance(c_max, int) and c_min >= 1 and c_max >= c_min:
             for c_one in range(c_min, min(c_max + 1, c_min + 256)):
                 meta['col_widths'][c_one - 1] = px
@@ -232,10 +355,28 @@ def _read_openpyxl_worksheet(sheet: Any, st_mod: Any) -> Tuple[Any, Dict[str, An
                 meta['col_widths'][c_idx] = px
             except ValueError:
                 pass
+    if hidden_cols:
+        meta['hidden_cols'] = sorted(hidden_cols)
 
+    hidden_rows: set = set()
     for row_idx_1, dim in sheet.row_dimensions.items():
-        if dim.height is not None and isinstance(row_idx_1, int) and row_idx_1 >= 1:
+        if not isinstance(row_idx_1, int) or row_idx_1 < 1:
+            continue
+        if getattr(dim, 'hidden', False):
+            hidden_rows.add(row_idx_1 - 1)
+        if dim.height is not None:
             meta['row_heights'][row_idx_1 - 1] = max(16, min(400, int(round(float(dim.height) * 96.0 / 72.0))))
+    if hidden_rows:
+        meta['hidden_rows'] = sorted(hidden_rows)
+
+    merged = [str(rng) for rng in (getattr(getattr(sheet, 'merged_cells', None), 'ranges', None) or [])]
+    if merged:
+        meta['merged_cells'] = merged
+
+    af = getattr(sheet, 'auto_filter', None)
+    af_ref = getattr(af, 'ref', None) if af is not None else None
+    if af_ref:
+        meta['auto_filter'] = str(af_ref)
 
     fp = sheet.freeze_panes
     if fp:
@@ -247,7 +388,7 @@ def _read_openpyxl_worksheet(sheet: Any, st_mod: Any) -> Tuple[Any, Dict[str, An
             meta['freeze_top_row'] = pos[0] >= 1
 
     from core.sheet_tools import read_rules, read_charts
-    read_rules(sheet, engine.cell_styles)
+    read_rules(sheet, engine.cell_styles, meta)
     read_charts(sheet, meta)
     return engine, meta
 
@@ -259,15 +400,19 @@ def _write_openpyxl_worksheet(
     st_mod: Any,
 ) -> None:
     """Write a FormulaEngine and metadata dict into an openpyxl worksheet."""
+    from openpyxl.comments import Comment as OpenpyxlComment
     from openpyxl.styles import Alignment as OpenpyxlAlignment
+    from openpyxl.styles import Border as OpenpyxlBorder
     from openpyxl.styles import Font as OpenpyxlFont
     from openpyxl.styles import PatternFill
+    from openpyxl.styles import Side as OpenpyxlSide
 
     col_index_to_letter = st_mod.col_index_to_letter
     cell_to_ref = st_mod.cell_to_ref
     meta = eff_meta or {}
+    raw_nf_map = meta.get('raw_number_formats') or {}
 
-    all_coords = set(engine.raw_cells.keys()) | set(engine.cell_styles.keys())
+    all_coords = set(engine.raw_cells.keys()) | set(engine.cell_styles.keys()) | set(raw_nf_map.keys())
     for r, c in sorted(all_coords):
         ws_cell = ws.cell(row=r + 1, column=c + 1)
         if (r, c) in engine.raw_cells:
@@ -284,51 +429,103 @@ def _write_openpyxl_worksheet(
             else:
                 ws_cell.value = _xlsx_value_from_raw(raw_val)
         st = engine.cell_styles.get((r, c), {})
-        if not st:
-            continue
-        bg_hex = _normalize_hex_color(st.get('bg'))
-        if bg_hex:
-            bg8 = 'FF' + bg_hex[1:].upper()
-            ws_cell.fill = PatternFill(fill_type='solid', start_color=bg8, end_color=bg8)
-        font_kwargs: Dict[str, Any] = {}
-        if st.get('bold'):
-            font_kwargs['bold'] = True
-        if st.get('italic'):
-            font_kwargs['italic'] = True
-        if st.get('underline'):
-            font_kwargs['underline'] = 'single'
-        fg_hex = _normalize_hex_color(st.get('fg'))
-        if fg_hex:
-            font_kwargs['color'] = 'FF' + fg_hex[1:].upper()
-        if font_kwargs:
-            ws_cell.font = OpenpyxlFont(**font_kwargs)
-        align_kwargs: Dict[str, Any] = {}
-        if st.get('align') in ('left', 'center', 'right'):
-            align_kwargs['horizontal'] = st['align']
-        if st.get('wrap'):
-            align_kwargs['wrap_text'] = True
-        if align_kwargs:
-            ws_cell.alignment = OpenpyxlAlignment(**align_kwargs)
+        if st:
+            bg_hex = _normalize_hex_color(st.get('bg'))
+            if bg_hex:
+                bg8 = 'FF' + bg_hex[1:].upper()
+                ws_cell.fill = PatternFill(fill_type='solid', start_color=bg8, end_color=bg8)
+            font_kwargs: Dict[str, Any] = {}
+            if st.get('bold'):
+                font_kwargs['bold'] = True
+            if st.get('italic'):
+                font_kwargs['italic'] = True
+            if st.get('underline'):
+                font_kwargs['underline'] = 'single'
+            fg_hex = _normalize_hex_color(st.get('fg'))
+            if fg_hex:
+                font_kwargs['color'] = 'FF' + fg_hex[1:].upper()
+            if font_kwargs:
+                ws_cell.font = OpenpyxlFont(**font_kwargs)
+            align_kwargs: Dict[str, Any] = {}
+            if st.get('align') in ('left', 'center', 'right'):
+                align_kwargs['horizontal'] = st['align']
+            if st.get('wrap'):
+                align_kwargs['wrap_text'] = True
+            if align_kwargs:
+                ws_cell.alignment = OpenpyxlAlignment(**align_kwargs)
+
         fmt = st.get('format')
+        fmt_inferred = st.get('format_inferred')
         dp = st.get('decimal_places')
         dp_int = int(dp) if isinstance(dp, int) and dp >= 0 else None
-        if fmt == 'currency':
-            dec_s = f'.{"0" * dp_int}' if (dp_int is not None and dp_int > 0) else ('' if dp_int == 0 else '.00')
-            ws_cell.number_format = f'$#,##0{dec_s}'
-        elif fmt == 'percent':
-            dec_s = f'.{"0" * dp_int}' if (dp_int is not None and dp_int > 0) else ('' if dp_int == 0 else '.0')
-            ws_cell.number_format = f'0{dec_s}%'
-        elif fmt == 'fixed2':
-            ws_cell.number_format = '#,##0.00'
-        elif dp_int is not None:
-            dec_s = f'.{"0" * dp_int}' if dp_int > 0 else ''
-            ws_cell.number_format = f'#,##0{dec_s}'
+        has_explicit_fmt = (fmt is not None and fmt != fmt_inferred) or (dp_int is not None)
+        raw_nf = raw_nf_map.get((r, c))
+        if has_explicit_fmt:
+            if fmt == 'currency':
+                dec_s = f'.{"0" * dp_int}' if (dp_int is not None and dp_int > 0) else ('' if dp_int == 0 else '.00')
+                ws_cell.number_format = f'$#,##0{dec_s}'
+            elif fmt == 'percent':
+                dec_s = f'.{"0" * dp_int}' if (dp_int is not None and dp_int > 0) else ('' if dp_int == 0 else '.0')
+                ws_cell.number_format = f'0{dec_s}%'
+            elif fmt == 'fixed2':
+                ws_cell.number_format = '#,##0.00'
+            elif fmt == 'general':
+                ws_cell.number_format = 'General'
+            elif dp_int is not None:
+                dec_s = f'.{"0" * dp_int}' if dp_int > 0 else ''
+                ws_cell.number_format = f'#,##0{dec_s}'
+        elif raw_nf:
+            ws_cell.number_format = raw_nf
+        elif fmt:
+            if fmt == 'currency':
+                ws_cell.number_format = '$#,##0.00'
+            elif fmt == 'percent':
+                ws_cell.number_format = '0.0%'
+            elif fmt == 'fixed2':
+                ws_cell.number_format = '#,##0.00'
+
+    for (r, c), b_dict in (meta.get('cell_borders') or {}).items():
+        if not isinstance(b_dict, dict):
+            continue
+        side_kwargs: Dict[str, Any] = {}
+        for side in ('top', 'bottom', 'left', 'right'):
+            spec = b_dict.get(side)
+            if isinstance(spec, dict) and spec.get('style'):
+                col_hex = _normalize_hex_color(spec.get('color'))
+                side_kwargs[side] = OpenpyxlSide(
+                    style=spec['style'],
+                    color=('FF' + col_hex[1:].upper()) if col_hex else None,
+                )
+        if side_kwargs:
+            ws.cell(row=r + 1, column=c + 1).border = OpenpyxlBorder(**side_kwargs)
+
+    for (r, c), c_info in (meta.get('comments') or {}).items():
+        if isinstance(c_info, dict):
+            ws.cell(row=r + 1, column=c + 1).comment = OpenpyxlComment(
+                str(c_info.get('text', '') or ''),
+                str(c_info.get('author', '') or ''),
+            )
+
+    for (r, c), hl_info in (meta.get('hyperlinks') or {}).items():
+        if isinstance(hl_info, dict) and hl_info.get('target'):
+            ws_cell = ws.cell(row=r + 1, column=c + 1)
+            ws_cell.hyperlink = str(hl_info['target'])
+            if hl_info.get('tooltip') and ws_cell.hyperlink is not None:
+                ws_cell.hyperlink.tooltip = str(hl_info['tooltip'])
 
     for c_idx, px in (meta.get('col_widths') or {}).items():
         try:
             ci = int(c_idx)
             if ci >= 0 and px:
                 ws.column_dimensions[col_index_to_letter(ci)].width = round(float(px) / 7.5, 2)
+        except (TypeError, ValueError):
+            pass
+
+    for ci in (meta.get('hidden_cols') or []):
+        try:
+            ci_int = int(ci)
+            if ci_int >= 0:
+                ws.column_dimensions[col_index_to_letter(ci_int)].hidden = True
         except (TypeError, ValueError):
             pass
 
@@ -340,9 +537,29 @@ def _write_openpyxl_worksheet(
         except (TypeError, ValueError):
             pass
 
+    for ri in (meta.get('hidden_rows') or []):
+        try:
+            ri_int = int(ri)
+            if ri_int >= 0:
+                ws.row_dimensions[ri_int + 1].hidden = True
+        except (TypeError, ValueError):
+            pass
+
+    for rng in (meta.get('merged_cells') or []):
+        try:
+            ws.merge_cells(str(rng))
+        except Exception:
+            pass
+
+    if meta.get('auto_filter'):
+        try:
+            ws.auto_filter.ref = str(meta['auto_filter'])
+        except Exception:
+            pass
+
     from core.sheet_tools import write_rules, add_chart
     from copy import deepcopy
-    write_rules(ws, engine.cell_styles)
+    write_rules(ws, engine.cell_styles, meta)
     for index, spec in enumerate(meta.get("charts", [])):
         add_chart(ws, spec, index)
     for chart in meta.get("other_charts", []):
@@ -429,6 +646,21 @@ def _link_and_recalculate_workbook(sheets: List[Tuple[str, Any, Dict[str, Any]]]
         shared_stack.clear()
 
 
+def _extract_vba_archive_bytes(wb: Any) -> Optional[bytes]:
+    """Serialize an openpyxl workbook's vba_archive into immutable zip bytes."""
+    vba_arch = getattr(wb, 'vba_archive', None)
+    if vba_arch is None:
+        return None
+    try:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zout:
+            for item_name in vba_arch.namelist():
+                zout.writestr(item_name, vba_arch.read(item_name))
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
 def load_workbook_to_engines(
     filepath: str,
 ) -> Tuple[List[Tuple[str, Any, Dict[str, Any]]], int]:
@@ -453,14 +685,27 @@ def load_workbook_to_engines(
             raise RuntimeError('openpyxl is required to load Excel spreadsheets.')
         import openpyxl
 
-        wb = openpyxl.load_workbook(filepath, data_only=False)
+        keep_vba = (ext == '.xlsm')
+        wb = openpyxl.load_workbook(filepath, data_only=False, keep_vba=keep_vba)
         try:
+            vba_bytes = _extract_vba_archive_bytes(wb) if keep_vba else None
             if not wb.worksheets:
-                sheets = [('Sheet1', FormulaEngine(), _default_sheet_meta('Sheet1'))]
+                meta = _default_sheet_meta('Sheet1')
+                if keep_vba:
+                    meta['_preserve_vba'] = True
+                    meta['_source_path'] = filepath
+                    if vba_bytes:
+                        meta['_vba_archive_bytes'] = vba_bytes
+                sheets = [('Sheet1', FormulaEngine(), meta)]
                 active_index = 0
             else:
                 for ws in wb.worksheets:
                     eng, meta = _read_openpyxl_worksheet(ws, st_mod)
+                    if keep_vba:
+                        meta['_preserve_vba'] = True
+                        meta['_source_path'] = filepath
+                        if vba_bytes:
+                            meta['_vba_archive_bytes'] = vba_bytes
                     sheets.append((meta.get('sheet_name') or 'Sheet1', eng, meta))
                 try:
                     active_index = wb.worksheets.index(wb.active) if wb.active in wb.worksheets else 0
@@ -468,6 +713,12 @@ def load_workbook_to_engines(
                     active_index = 0
                 active_index = max(0, min(len(sheets) - 1, active_index))
         finally:
+            vba_arch = getattr(wb, 'vba_archive', None)
+            if vba_arch is not None:
+                try:
+                    vba_arch.close()
+                except Exception:
+                    pass
             wb.close()
 
         _link_and_recalculate_workbook(sheets)
@@ -565,10 +816,45 @@ def save_workbook_to_spreadsheet(
     act_idx = max(0, min(len(sheets) - 1, int(active_index or 0)))
     ext = os.path.splitext(filepath)[1].lower()
 
-    if ext == '.xlsx':
+    if ext in ('.xlsx', '.xlsm'):
         if not OPENPYXL_AVAILABLE:
             raise RuntimeError('openpyxl is required to save Excel spreadsheets.')
         import openpyxl
+
+        vba_bytes: Optional[bytes] = None
+        preserve_vba = (ext == '.xlsm') or any(bool((m or {}).get('_preserve_vba')) for _, _, m in sheets)
+        if ext == '.xlsm' and preserve_vba:
+            source_path: Optional[str] = None
+            for _, _, m in sheets:
+                if not m:
+                    continue
+                if vba_bytes is None and m.get('_vba_archive_bytes'):
+                    vba_bytes = m.get('_vba_archive_bytes')
+                if source_path is None and m.get('_source_path'):
+                    source_path = m.get('_source_path')
+            if vba_bytes is None:
+                for cand in (filepath, source_path):
+                    if cand and os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                        src_wb = None
+                        try:
+                            src_wb = openpyxl.load_workbook(cand, data_only=False, keep_vba=True)
+                            vba_bytes = _extract_vba_archive_bytes(src_wb)
+                            if vba_bytes:
+                                break
+                        except Exception:
+                            vba_bytes = None
+                        finally:
+                            if src_wb is not None:
+                                vba_arch = getattr(src_wb, 'vba_archive', None)
+                                if vba_arch is not None:
+                                    try:
+                                        vba_arch.close()
+                                    except Exception:
+                                        pass
+                                try:
+                                    src_wb.close()
+                                except Exception:
+                                    pass
 
         wb = openpyxl.Workbook()
         used_titles: set = set()
@@ -584,7 +870,18 @@ def save_workbook_to_spreadsheet(
             _write_openpyxl_worksheet(ws, engine, eff_meta, st_mod)
 
         wb.active = act_idx
-        wb.save(filepath)
+        if ext == '.xlsm' and vba_bytes:
+            wb.vba_archive = zipfile.ZipFile(io.BytesIO(vba_bytes), 'r')
+        try:
+            wb.save(filepath)
+        finally:
+            vba_arch = getattr(wb, 'vba_archive', None)
+            if vba_arch is not None:
+                try:
+                    vba_arch.close()
+                except Exception:
+                    pass
+                wb.vba_archive = None
         return True
 
     if ext in ('.csv', '.tsv'):
