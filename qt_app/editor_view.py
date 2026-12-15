@@ -1228,9 +1228,12 @@ class WordDocumentTab(QWidget):
         return str(res) if res is not None else ""
 
     def get_markdown_sync(
-        self, include_deleted: bool = False, include_comments: bool = True
+        self,
+        include_deleted: bool = False,
+        include_comments: bool = True,
+        strict: bool = False,
     ) -> str:
-        payload = self.get_payload_sync()
+        payload = self.get_payload_sync(strict=strict)
         return prosemirror_to_markdown(
             payload,
             include_deleted=include_deleted,
@@ -1453,6 +1456,34 @@ class WordDocumentTab(QWidget):
         if isinstance(res, dict):
             return res
         return {"ok": False, "commentId": cid, "quote": ""}
+
+    def add_comment_on_quote(self, comment_id: str, quote: str) -> dict:
+        cid = str(comment_id or "").strip()
+        q = str(quote or "").strip()
+        if not self.is_ready or not cid or not q:
+            return {"ok": False, "commentId": cid, "quote": q}
+        js_expr = (
+            "(() => {"
+            " if (!window.editorAPI) return null;"
+            " if (typeof window.editorAPI.addCommentOnQuote === 'function') {"
+            f"   return window.editorAPI.addCommentOnQuote({json.dumps(cid)}, {json.dumps(q)});"
+            " }"
+            " if (typeof window.editorAPI.findNext === 'function' && typeof window.editorAPI.addCommentOnSelection === 'function') {"
+            f"   let m = window.editorAPI.findNext({json.dumps(q)}, true, true, false, false);"
+            "   if (!m || !m.found) {"
+            f"     m = window.editorAPI.findNext({json.dumps(q)}, false, true, false, false);"
+            "   }"
+            "   if (m && m.found) {"
+            f"     return window.editorAPI.addCommentOnSelection({json.dumps(cid)});"
+            "   }"
+            " }"
+            " return null;"
+            "})()"
+        )
+        res = self._run_js_json_sync(js_expr)
+        if isinstance(res, dict):
+            return res
+        return {"ok": False, "commentId": cid, "quote": q}
 
     def remove_comment_mark(self, comment_id: str) -> None:
         self._run_js(

@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.parse import urlparse, unquote
 from typing import Optional, Dict, Tuple, List, Any, Callable, Set, Union
 
+from core.safe_save import save_atomic
+
 # Try to import markdown
 try:
     import markdown
@@ -1277,9 +1279,14 @@ def export_to_html(md_content: str, output_path: str,
         raise RuntimeError("Python 'markdown' package is required. Install with: pip install markdown")
     
     html = _markdown_to_html(md_content, theme, page_settings=page_settings, base_path=base_path)
-    
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(html)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_atomic(
+        str(out_path),
+        lambda staged: Path(staged).write_text(html, encoding="utf-8"),
+        set(),
+    )
     return True
 
 

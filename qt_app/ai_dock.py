@@ -1822,6 +1822,7 @@ class AIChatDock(QDockWidget):
     applyCommentActionsRequested = Signal(str)
     contextHint = Signal(str)
     busyStateChanged = Signal(bool, str)
+    assistantReplyCompleted = Signal(str)
 
     def __init__(
         self,
@@ -3532,6 +3533,8 @@ class AIChatDock(QDockWidget):
             return
         if not self._provider_ready():
             return
+        if self._is_generating or self.llm_client is None:
+            return
 
         attachments = list(self._attachments)
         self.input_edit.clear()
@@ -3546,6 +3549,11 @@ class AIChatDock(QDockWidget):
         attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         if self._is_generating or self.llm_client is None:
+            if message:
+                self.input_edit.setPlainText(message)
+            if attachments is not None:
+                self._attachments = list(attachments or [])
+                self._rebuild_attachment_pills()
             return
 
         api_history = self._history_for_api() if self.include_history_cb.isChecked() else []
@@ -3580,6 +3588,8 @@ class AIChatDock(QDockWidget):
         except Exception as exc:
             QMessageBox.warning(self, "Context unavailable", f"Message was not sent.\n{exc}")
             self.input_edit.setPlainText(message)
+            self._attachments = list(attachments or [])
+            self._rebuild_attachment_pills()
             return
 
         display_msg = message
@@ -3718,6 +3728,8 @@ class AIChatDock(QDockWidget):
                 self.history_manager.add_message(
                     job.stream_msg, job.doc_key, branch_id=job.branch_id
                 )
+            if status_text != "Stopped":
+                self.assistantReplyCompleted.emit(final_text)
         else:
             if is_current_view and job.stream_msg in self._messages:
                 self._messages.remove(job.stream_msg)

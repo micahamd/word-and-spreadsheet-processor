@@ -25,12 +25,37 @@ class Recovery:
         lock.setStaleLockTime(0)
         return lock if lock.tryLock(0) else None
 
+    @staticmethod
+    def _meta_path(path: Path) -> Path:
+        return path.with_suffix(".meta.json")
+
+    def _discard_failed_tab(self, tab) -> None:
+        if tab is None:
+            return
+        try:
+            tabs = self.window.tab_widget
+            idx = tabs.indexOf(tab)
+            if idx >= 0:
+                tabs.removeTab(idx)
+        except Exception:
+            pass
+        if hasattr(tab, "_mark_closed"):
+            try:
+                tab._mark_closed()
+            except Exception:
+                pass
+        try:
+            tab.deleteLater()
+        except Exception:
+            pass
+
     def forget(self, tab):
         entry = self.entries.pop(tab, None)
         if entry:
             path, lock = entry
             try:
                 path.unlink(missing_ok=True)
+                self._meta_path(path).unlink(missing_ok=True)
             except OSError as exc:
                 self.error(exc)
             finally:
@@ -67,13 +92,39 @@ class Recovery:
             data = [(s.name, s.engine, s.meta) for s in tab._sheets]
             save_atomic(path, lambda dest: save_workbook_to_spreadsheet(
                 data, dest, active_index=tab._active_sheet_idx), set())
+            stamp = getattr(tab, "saved_stamp", None)
+            fp = getattr(tab, "file_path", None)
+            src_fp = getattr(tab, "source_file_path", None) or fp
+            meta = {
+                "file_path": fp,
+                "source_file_path": src_fp,
+                "saved_stamp": list(stamp) if stamp else None,
+            }
+            save_atomic(self._meta_path(path), lambda dest: Path(dest).write_text(
+                json.dumps(meta, ensure_ascii=False), encoding="utf8"), set())
             return
 
         def save(raw):
             if self.entries.get(tab) != (path, lock) or not raw:
                 return
             try:
-                info = {"title": tab.tab_title, "payload": json.loads(raw)}
+                stamp = getattr(tab, "saved_stamp", None)
+                fp = getattr(tab, "file_path", None)
+                src_fp = getattr(tab, "source_file_path", None)
+                docx_baseline_path = None
+                if getattr(tab, "docx_baseline", None) is not None:
+                    candidate = fp or src_fp
+                    if candidate and str(candidate).lower().endswith(".docx"):
+                        docx_baseline_path = str(candidate)
+                info = {
+                    "title": tab.tab_title,
+                    "payload": json.loads(raw),
+                    "file_path": fp,
+                    "source_file_path": src_fp,
+                    "default_save_ext": getattr(tab, "default_save_ext", ".docx") or ".docx",
+                    "saved_stamp": list(stamp) if stamp else None,
+                    "docx_baseline_path": docx_baseline_path,
+                }
                 if tab.source_editor.document().isModified():
                     info["source"] = tab.source_editor.toPlainText()
                 save_atomic(path, lambda dest: Path(dest).write_text(
@@ -100,33 +151,88 @@ class Recovery:
                     f"Open the unsaved {kind} from {when} as a new copy? Cancel keeps it for later.",
                     opt.Open | opt.Discard | opt.Cancel, opt.Open)
                 if choice == opt.Discard:
-                    path.unlink()
+                    path.unlink(missing_ok=True)
+                    self._meta_path(path).unlink(missing_ok=True)
                 elif choice == opt.Open:
                     tab = self.restore(path)
                     self.entries[tab] = path, lock
                     lock = None
             except Exception as exc:
                 QMessageBox.warning(self.window, "Recovery failed", str(exc))
+                try:
+                    if path.exists():
+                        corrupt_path = path.with_suffix(path.suffix + ".corrupt")
+                        if corrupt_path.exists():
+                            corrupt_path = path.with_name(f"{path.name}.{uuid4().hex[:6]}.corrupt")
+                        path.rename(corrupt_path)
+                    meta_path = self._meta_path(path)
+                    if meta_path.exists():
+                        meta_corrupt = meta_path.with_suffix(meta_path.suffix + ".corrupt")
+                        if meta_corrupt.exists():
+                            meta_corrupt = meta_path.with_name(f"{meta_path.name}.{uuid4().hex[:6]}.corrupt")
+                        meta_path.rename(meta_corrupt)
+                except OSError:
+                    pass
             finally:
                 if lock is not None:
                     lock.unlock()
 
     def restore(self, path):
         if path.suffix == ".mdsheet":
+            meta = {}
+            meta_path = self._meta_path(path)
+            if meta_path.is_file():
+                try:
+                    loaded_meta = json.loads(meta_path.read_text(encoding="utf8"))
+                    if isinstance(loaded_meta, dict):
+                        meta = loaded_meta
+                except Exception:
+                    meta = {}
             tab = self.window.new_spreadsheet_tab("Recovered workbook")
-            if not tab.load_file(str(path)):
-                raise ValueError("Cannot load the workbook copy")
-            tab.file_path = None
-            tab._on_model_modified()
+            try:
+                if not tab.load_file(str(path)):
+                    raise ValueError("Cannot load the workbook copy")
+                tab.file_path = None
+                src_fp = meta.get("source_file_path") or meta.get("file_path")
+                if src_fp:
+                    tab.source_file_path = str(src_fp)
+                tab._on_model_modified()
+            except Exception:
+                self._discard_failed_tab(tab)
+                raise
         else:
             info = json.loads(path.read_text(encoding="utf8"))
+            if not isinstance(info, dict) or not isinstance(info.get("payload"), dict):
+                raise ValueError("Invalid recovery document payload")
             tab = self.window.new_document_tab("Recovered " + (info.get("title") or "document"))
-            tab.load_payload(info["payload"])
-            tab.set_dirty(True)
-            if "source" in info:
-                tab.source_editor.setPlainText(info["source"])
-                tab.source_editor.document().setModified(True)
-                tab.source_pane.show()
+            try:
+                tab.load_payload(info["payload"])
+                src_fp = info.get("source_file_path") or info.get("file_path")
+                if src_fp:
+                    tab.source_file_path = str(src_fp)
+                default_ext = info.get("default_save_ext")
+                if isinstance(default_ext, str) and default_ext.strip():
+                    tab.default_save_ext = default_ext.strip()
+                baseline_path = info.get("docx_baseline_path")
+                if (
+                    isinstance(baseline_path, str)
+                    and baseline_path.lower().endswith(".docx")
+                    and Path(baseline_path).is_file()
+                ):
+                    try:
+                        from core.docx_ast import docx_to_prosemirror
+                        tab.docx_baseline = docx_to_prosemirror(baseline_path)
+                    except Exception:
+                        pass
+                tab.file_path = None
+                tab.set_dirty(True)
+                if "source" in info and isinstance(info["source"], str):
+                    tab.source_editor.setPlainText(info["source"])
+                    tab.source_editor.document().setModified(True)
+                    tab.source_pane.show()
+            except Exception:
+                self._discard_failed_tab(tab)
+                raise
         return tab
 
     def close(self):

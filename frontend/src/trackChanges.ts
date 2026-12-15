@@ -692,7 +692,7 @@ export function applySuggestionHunks(
         ranges.push({ start: Math.max(from, pos + 1), end: Math.min(to, pos + node.nodeSize - 1) });
         if (!node.type.allowsMarkType(insType) || !node.type.allowsMarkType(delType)) unsupported = true;
       }
-      if ((node.isLeaf && !node.isText) || node.marks.some(m => m.type === insType || m.type === delType)) {
+      if ((node.isLeaf && !node.isText && node.type !== hardBreakType) || node.marks.some(m => m.type === insType || m.type === delType)) {
         unsupported = true;
       }
     });
@@ -701,6 +701,11 @@ export function applySuggestionHunks(
     let cursor = ranges[0].start;
     for (const h of hunks) {
       if (h.op === 'equal' && h.text === '\n') {
+        const hbNode = hardBreakType ? state.doc.nodeAt(cursor) : null;
+        if (cursor < ranges[block].end && hbNode?.type === hardBreakType) {
+          cursor += hbNode.nodeSize;
+          continue;
+        }
         if (cursor !== ranges[block].end || ++block >= ranges.length) return false;
         cursor = ranges[block].start;
         continue;
@@ -709,14 +714,16 @@ export function applySuggestionHunks(
       const start = tr.mapping.map(cursor);
       if (h.op === 'insert') {
         const original = state.doc.resolve(cursor);
-        const marks = original.nodeBefore?.marks ?? original.nodeAfter?.marks ?? [];
-        const mark = insType.create({ ...makeMarkForHunk(h)[0].attrs, changeId: nextChangeId('ai-ins') });
-        tr.insert(start, schema.text(h.text, mark.addToSet(marks)));
+        const inheritedMarks = (original.nodeBefore?.marks ?? original.nodeAfter?.marks ?? []).filter(
+          (m) => m.type.name !== 'comment' && m.type.name !== 'link'
+        );
+        const mark = insType.create({ ...makeMarkForHunk(h)[0].attrs, changeId: h.changeId || nextChangeId('ai-ins') });
+        tr.insert(start, schema.text(h.text, mark.addToSet(inheritedMarks)));
       } else {
         const end = cursor + h.text.length;
-        if (end > ranges[block].end || state.doc.textBetween(cursor, end) !== h.text) return false;
+        if (end > ranges[block].end || state.doc.textBetween(cursor, end, '\n', ' ') !== h.text) return false;
         if (h.op === 'delete') {
-          const mark = delType.create({ ...makeMarkForHunk(h)[0].attrs, changeId: nextChangeId('ai-del') });
+          const mark = delType.create({ ...makeMarkForHunk(h)[0].attrs, changeId: h.changeId || nextChangeId('ai-del') });
           tr.addMark(start, tr.mapping.map(end), mark);
         }
         cursor = end;

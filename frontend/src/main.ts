@@ -2709,6 +2709,55 @@ const editorAPI = {
     return { ok, commentId: cid, quote };
   },
 
+  addCommentOnQuote(commentId: string, quote: string): { ok: boolean; commentId: string; quote: string } {
+    const cid = String(commentId || '').trim();
+    const rawQuote = String(quote || '').trim();
+    if (!cid || !rawQuote) return { ok: false, commentId: cid, quote: '' };
+
+    const { fullText, chunks } = buildSearchIndex();
+    let matchStart = -1;
+    let matchLen = 0;
+
+    const exactIdx = fullText.indexOf(rawQuote);
+    if (exactIdx !== -1) {
+      matchStart = exactIdx;
+      matchLen = rawQuote.length;
+    } else {
+      const ciIdx = fullText.toLowerCase().indexOf(rawQuote.toLowerCase());
+      if (ciIdx !== -1) {
+        matchStart = ciIdx;
+        matchLen = rawQuote.length;
+      } else {
+        const tokens = rawQuote.split(/\s+/).filter(Boolean);
+        if (tokens.length > 0) {
+          const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+          const re = new RegExp(escaped.join('\\s+'), 'i');
+          const m = re.exec(fullText);
+          if (m && m[0].length > 0) {
+            matchStart = m.index;
+            matchLen = m[0].length;
+          }
+        }
+      }
+    }
+
+    if (matchStart !== -1 && matchLen > 0) {
+      const from = linearOffsetToDocPos(chunks, matchStart, false);
+      const to = linearOffsetToDocPos(chunks, matchStart + matchLen, true);
+      const markType = editor.state.schema.marks.comment;
+      if (markType && from < to) {
+        const matchedText = fullText.slice(matchStart, matchStart + matchLen);
+        const tr = editor.state.tr.addMark(from, to, markType.create({ commentId: cid }));
+        editor.view.dispatch(tr);
+        syncResolvedCommentDOM();
+        updateFloatingReviewBar();
+        return { ok: true, commentId: cid, quote: matchedText };
+      }
+    }
+
+    return { ok: false, commentId: cid, quote: rawQuote };
+  },
+
   removeCommentMark(commentId: string): boolean {
     const ok = editor.commands.unsetComment(String(commentId || ''));
     if (ok) {

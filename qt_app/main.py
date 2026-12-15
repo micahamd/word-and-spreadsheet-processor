@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -18,7 +19,7 @@ _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
-from PySide6.QtCore import QEventLoop, QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QFileSystemWatcher, QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -136,6 +137,30 @@ _TABLE_STYLE_PRESETS: Tuple[Tuple[str, str], ...] = (
     ("Banded / Striped", "striped"),
     ("Theme Accent Header", "accent-header"),
 )
+
+
+def _resolve_norm_path(path: Optional[str]) -> str:
+    """Resolve symlinks/relative segments and normalize case for consistent path comparisons."""
+    if not path:
+        return ""
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except Exception:
+        return os.path.normcase(os.path.abspath(path))
+
+
+def _pm_block_plain_for_selection(node: Any) -> str:
+    """Extract plain text from a ProseMirror block matching TipTap selection textBetween."""
+    if not isinstance(node, dict):
+        return ""
+    ntype = node.get("type")
+    if ntype == "text":
+        return str(node.get("text") or "")
+    if ntype == "hardBreak":
+        return "\n"
+    if ntype in ("mathInline", "image", "crossRef", "footnoteRef"):
+        return " "
+    return "".join(_pm_block_plain_for_selection(c) for c in (node.get("content") or ()))
 
 
 def _extract_ast_track_changes(doc_node: Any) -> List[dict]:
@@ -474,9 +499,20 @@ class NoteProcessorWindow(QMainWindow):
         self._import_workers: List[_DocumentImportWorker] = []
         self._exporting_tabs: Set[int] = set()
         self._session_loaded: bool = False
+        self._cli_launch_mode: bool = False
         self._theme_apply_pending: bool = False
         self._active_processes: Dict[str, str] = {}
         self._active_context_menu: Optional[QMenu] = None
+        self._is_closing: bool = False
+        self._file_watcher = QFileSystemWatcher(self)
+        self._file_watcher.fileChanged.connect(self._on_watched_file_changed)
+        self._saving_paths: Set[str] = set()
+        self._pending_external_changes: Set[str] = set()
+        self._prompting_external_paths: Set[str] = set()
+        self._external_change_timer = QTimer(self)
+        self._external_change_timer.setSingleShot(True)
+        self._external_change_timer.setInterval(250)
+        self._external_change_timer.timeout.connect(self._process_pending_external_changes)
 
         self.setWindowTitle("MarkItDown Word & Spreadsheet Processor")
         self.resize(1360, 880)
@@ -591,6 +627,10 @@ class NoteProcessorWindow(QMainWindow):
 
         self.recent_menu = file_menu.addMenu("Open &Recent")
         self._rebuild_recent_menu()
+
+        act_reload = QAction("&Reload from Disk", self)
+        act_reload.triggered.connect(self.reload_current_file)
+        file_menu.addAction(act_reload)
 
         file_menu.addSeparator()
 
@@ -1025,6 +1065,7 @@ class NoteProcessorWindow(QMainWindow):
         self.ai_dock.busyStateChanged.connect(
             lambda active, msg: self.set_process_activity("ai", bool(active), str(msg or ""))
         )
+        self.ai_dock.assistantReplyCompleted.connect(self._on_ai_reply_auto_read)
 
     # ------------------------------------------------------------------ Tab Helpers
 
@@ -1330,12 +1371,35 @@ class NoteProcessorWindow(QMainWindow):
             if not filepath:
                 return None
 
-        norm_target = os.path.normcase(os.path.abspath(filepath))
+        norm_target = _resolve_norm_path(filepath)
         for idx in range(self.tab_widget.count()):
             w = self.tab_widget.widget(idx)
             w_path = getattr(w, "file_path", None) or getattr(w, "source_file_path", None)
-            if w_path and os.path.normcase(os.path.abspath(w_path)) == norm_target:
+            if w_path and _resolve_norm_path(w_path) == norm_target:
                 self.tab_widget.setCurrentIndex(idx)
+                disk_path = getattr(w, "file_path", None)
+                if (
+                    disk_path
+                    and os.path.isfile(disk_path)
+                    and file_stamp(disk_path) != getattr(w, "saved_stamp", None)
+                ):
+                    dirty = self._tab_is_modified(w)
+                    if not self._headless:
+                        msg = (
+                            f"'{self._tab_display_name(w)}' is already open with unsaved changes, "
+                            "and the file on disk has changed.\n\nReload from disk and discard unsaved changes?"
+                            if dirty
+                            else f"'{self._tab_display_name(w)}' is already open and the file on disk has changed.\n\nReload from disk?"
+                        )
+                        ans = QMessageBox.question(
+                            self,
+                            "File Changed on Disk",
+                            msg,
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                            QMessageBox.StandardButton.No if dirty else QMessageBox.StandardButton.Yes,
+                        )
+                        if ans == QMessageBox.StandardButton.Yes:
+                            self.reload_tab_from_disk(w, confirm_if_dirty=False)
                 return w
 
         if not os.path.isfile(filepath):
@@ -1350,6 +1414,7 @@ class NoteProcessorWindow(QMainWindow):
         return self._open_document_file(filepath, ext)
 
     def _open_spreadsheet_file(self, filepath: str) -> Optional[QtSpreadsheetTab]:
+        initial_stamp = file_stamp(filepath)
         tab = QtSpreadsheetTab(self)
         tab.tab_title = os.path.basename(filepath)  # type: ignore[attr-defined]
         if hasattr(tab, "set_inline_toolbar_visible"):
@@ -1359,11 +1424,12 @@ class NoteProcessorWindow(QMainWindow):
         if not tab.load_file(filepath):
             tab.deleteLater()
             return None
-        tab.saved_stamp = file_stamp(filepath)
+        tab.saved_stamp = initial_stamp if initial_stamp is not None else file_stamp(filepath)
         self._wire_sheet_tab(tab)
         idx = self.tab_widget.addTab(tab, os.path.basename(filepath))
         self.tab_widget.setCurrentIndex(idx)
         self._refresh_tab_title(tab)
+        self._sync_watched_files()
         if hasattr(self.ai_dock, "refresh_open_tabs"):
             self.ai_dock.refresh_open_tabs()
         self._add_recent_file(filepath)
@@ -1371,6 +1437,7 @@ class NoteProcessorWindow(QMainWindow):
         return tab
 
     def _open_document_file(self, filepath: str, ext: str) -> Optional[WordDocumentTab]:
+        initial_stamp = file_stamp(filepath)
         payload: Optional[dict] = None
         if ext in _DIRECT_DOC_EXTS or self._headless:
             try:
@@ -1398,7 +1465,7 @@ class NoteProcessorWindow(QMainWindow):
             default_save_ext=default_ext,
         )
         tab.source_file_path = filepath
-        tab.saved_stamp = file_stamp(tab.file_path)
+        tab.saved_stamp = initial_stamp if tab.file_path else None
         self._configure_word_tab(tab)
         tab.load_payload(payload)
 
@@ -1410,6 +1477,7 @@ class NoteProcessorWindow(QMainWindow):
         idx = self.tab_widget.addTab(tab, os.path.basename(filepath))
         self.tab_widget.setCurrentIndex(idx)
         self._refresh_tab_title(tab)
+        self._sync_watched_files()
         if hasattr(self.ai_dock, "refresh_open_tabs"):
             self.ai_dock.refresh_open_tabs()
         self._add_recent_file(filepath)
@@ -1489,8 +1557,206 @@ class NoteProcessorWindow(QMainWindow):
             self._import_workers.remove(worker)
         worker.deleteLater()
 
+    def _sync_watched_files(self) -> None:
+        desired: Dict[str, str] = {}
+        for idx in range(self.tab_widget.count()):
+            w = self.tab_widget.widget(idx)
+            fp = getattr(w, "file_path", None)
+            if fp and os.path.isfile(fp):
+                norm = _resolve_norm_path(fp)
+                if norm and norm not in desired:
+                    desired[norm] = fp
+
+        current_paths = list(self._file_watcher.files())
+        current_by_norm: Dict[str, List[str]] = {}
+        for p in current_paths:
+            current_by_norm.setdefault(_resolve_norm_path(p), []).append(p)
+
+        to_remove = [p for norm, paths in current_by_norm.items() if norm not in desired for p in paths]
+        if to_remove:
+            self._file_watcher.removePaths(to_remove)
+
+        to_add = [fp for norm, fp in desired.items() if norm not in current_by_norm]
+        if to_add:
+            self._file_watcher.addPaths(to_add)
+
+    def _readd_watched_path(self, path: Optional[str]) -> None:
+        if not path or not os.path.isfile(path):
+            self._sync_watched_files()
+            return
+        norm = _resolve_norm_path(path)
+        for existing in list(self._file_watcher.files()):
+            if _resolve_norm_path(existing) == norm:
+                self._file_watcher.removePath(existing)
+        self._file_watcher.addPath(path)
+        self._sync_watched_files()
+
+    def _on_watched_file_changed(self, path: str) -> None:
+        if getattr(self, "_is_closing", False):
+            return
+        norm = _resolve_norm_path(path)
+        if not norm or norm in self._saving_paths:
+            return
+        self._pending_external_changes.add(norm)
+        self._external_change_timer.start()
+
+    def _process_pending_external_changes(self) -> None:
+        if getattr(self, "_is_closing", False) or not self._pending_external_changes:
+            return
+        pending = list(self._pending_external_changes)
+        self._pending_external_changes.clear()
+        for norm in pending:
+            if norm in self._saving_paths or norm in self._prompting_external_paths:
+                continue
+            matching_tabs = []
+            for idx in range(self.tab_widget.count()):
+                w = self.tab_widget.widget(idx)
+                fp = getattr(w, "file_path", None)
+                if fp and _resolve_norm_path(fp) == norm:
+                    matching_tabs.append(w)
+            if not matching_tabs:
+                continue
+            for tab in matching_tabs:
+                fp = getattr(tab, "file_path", None)
+                if not fp:
+                    continue
+                if os.path.isfile(fp):
+                    self._readd_watched_path(fp)
+                cur_stamp = file_stamp(fp)
+                if cur_stamp == getattr(tab, "saved_stamp", None):
+                    continue
+                if self._headless:
+                    continue
+                self._prompting_external_paths.add(norm)
+                try:
+                    name = self._tab_display_name(tab)
+                    dirty = self._tab_is_modified(tab)
+                    exists_on_disk = os.path.isfile(fp)
+                    box = QMessageBox(self)
+                    box.setIcon(QMessageBox.Icon.Warning)
+                    box.setWindowTitle("External File Modification")
+                    if not exists_on_disk:
+                        box.setText(f"'{name}' was moved or deleted outside the application.")
+                        box.setInformativeText(
+                            "Choose 'Keep Mine' to allow overwriting at this path, or 'Ignore' to warn on save."
+                        )
+                        btn_reload = None
+                    else:
+                        msg = f"'{name}' was modified outside the application."
+                        if dirty:
+                            msg += " You also have unsaved changes in this tab."
+                        box.setText(msg)
+                        box.setInformativeText(
+                            "Reload from disk (discards unsaved tab edits), Keep Mine (allow overwrite), or Ignore?"
+                            if dirty
+                            else "Reload from disk, Keep Mine (allow overwrite), or Ignore?"
+                        )
+                        btn_reload = box.addButton("Reload from Disk", QMessageBox.ButtonRole.AcceptRole)
+                    btn_keep = box.addButton("Keep Mine (Allow Overwrite)", QMessageBox.ButtonRole.ActionRole)
+                    btn_ignore = box.addButton("Ignore", QMessageBox.ButtonRole.RejectRole)
+                    box.setDefaultButton(btn_reload if (btn_reload is not None and not dirty) else btn_ignore)
+                    box.exec()
+                    clicked = box.clickedButton()
+                    if btn_reload is not None and clicked is btn_reload:
+                        self.reload_tab_from_disk(tab, confirm_if_dirty=False)
+                    elif clicked is btn_keep:
+                        tab.saved_stamp = file_stamp(fp)
+                        self.statusBar().showMessage(f"Keeping editor version of {name}", 4000)
+                finally:
+                    self._prompting_external_paths.discard(norm)
+
+    def reload_tab_from_disk(self, tab: Optional[QWidget] = None, *, confirm_if_dirty: bool = True) -> bool:
+        """Reload an open Word or Spreadsheet tab from its backing file on disk."""
+        target = tab if tab is not None else self._current_tab()
+        if target is None:
+            return False
+        path = getattr(target, "file_path", None) or getattr(target, "source_file_path", None)
+        if not path or not os.path.isfile(path):
+            if not self._headless:
+                QMessageBox.warning(
+                    self,
+                    "Reload from Disk",
+                    "This tab has no existing file on disk to reload from.",
+                )
+            return False
+
+        if confirm_if_dirty and self._tab_is_modified(target) and not self._headless:
+            ans = QMessageBox.question(
+                self,
+                "Reload from Disk",
+                f"'{self._tab_display_name(target)}' has unsaved changes.\n\n"
+                "Discard unsaved changes and reload from disk?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+
+        if isinstance(target, QtSpreadsheetTab):
+            initial_stamp = file_stamp(path)
+            if not target.load_file(path):
+                return False
+            target.saved_stamp = initial_stamp if initial_stamp is not None else file_stamp(path)
+            if self.recovery:
+                self.recovery.forget(target)
+            self._refresh_tab_title(target)
+            self._readd_watched_path(path)
+            if self._current_sheet_tab() is target:
+                self._on_current_tab_changed(self.tab_widget.currentIndex())
+            self.statusBar().showMessage(f"Reloaded {os.path.basename(path)}", 4000)
+            return True
+
+        if isinstance(target, WordDocumentTab):
+            initial_stamp = file_stamp(path)
+            ext = os.path.splitext(path)[1].lower()
+            if ext in _DIRECT_DOC_EXTS or self._headless:
+                try:
+                    payload = import_any_document_to_prosemirror(path)
+                except Exception as exc:
+                    if not self._headless:
+                        QMessageBox.critical(
+                            self,
+                            "Reload Failed",
+                            f"Could not reload '{os.path.basename(path)}':\n{exc}",
+                        )
+                    return False
+            else:
+                payload = self._import_with_progress_dialog(path)
+                if payload is None:
+                    return False
+
+            target.source_editor.blockSignals(True)
+            target.source_editor.document().setModified(False)
+            target.source_editor.blockSignals(False)
+            target.docx_baseline = None
+            target._capture_import = bool(target.file_path and target.file_path.lower().endswith(".docx"))
+            target.load_payload(payload)
+            target.saved_stamp = initial_stamp if target.file_path else None
+            target.set_dirty(False)
+
+            ast_changes = _extract_ast_track_changes(payload.get("doc"))
+            target._track_changes = ast_changes
+            if target.source_pane.isVisible() and target.is_ready:
+                target._refresh_source_markdown()
+            if self.recovery:
+                self.recovery.forget(target)
+            self._refresh_tab_title(target)
+            self._readd_watched_path(target.file_path)
+            if self._current_word_tab() is target:
+                self.comments_dock.update_comments(list(payload.get("comments") or []))
+                self.comments_dock.update_track_changes(ast_changes)
+                self._update_tc_badge(target._track_changes_enabled, len(ast_changes))
+            self.statusBar().showMessage(f"Reloaded {os.path.basename(path)}", 4000)
+            return True
+
+        return False
+
+    def reload_current_file(self) -> bool:
+        """Reload the currently active tab from disk."""
+        return self.reload_tab_from_disk(self._current_tab(), confirm_if_dirty=True)
+
     def _changed_on_disk(self, tab, target):
-        if not tab.file_path or os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(tab.file_path)):
+        if not tab.file_path or _resolve_norm_path(target) != _resolve_norm_path(tab.file_path):
             return False
         if file_stamp(target) == getattr(tab, "saved_stamp", None):
             return False
@@ -1506,9 +1772,16 @@ class NoteProcessorWindow(QMainWindow):
             if sheet.file_path and not sheet.is_partial_export(sheet.file_path):
                 if self._changed_on_disk(sheet, sheet.file_path):
                     return False
-                ok = sheet.save_file(sheet.file_path)
+                norm_sheet_path = _resolve_norm_path(sheet.file_path)
+                self._saving_paths.add(norm_sheet_path)
+                try:
+                    ok = sheet.save_file(sheet.file_path)
+                finally:
+                    self._saving_paths.discard(norm_sheet_path)
+                    self._pending_external_changes.discard(norm_sheet_path)
                 if ok:
                     sheet.saved_stamp = file_stamp(sheet.file_path)
+                    self._readd_watched_path(sheet.file_path)
                     self._refresh_tab_title(sheet)
                     self._add_recent_file(sheet.file_path)
                     self.statusBar().showMessage(f"Saved {os.path.basename(sheet.file_path)}", 3000)
@@ -1666,6 +1939,8 @@ class NoteProcessorWindow(QMainWindow):
             return False
         fmt_label = "Markdown" if is_markdown else "Word (.docx)"
         self.set_process_activity("export", True, f"Saving {fmt_label}...")
+        norm_out = _resolve_norm_path(out_path)
+        self._saving_paths.add(norm_out)
         try:
             payload = tab.get_payload_sync(strict=True)
             if is_markdown:
@@ -1691,6 +1966,9 @@ class NoteProcessorWindow(QMainWindow):
             if not self._headless:
                 QMessageBox.critical(self, "Save Failed", f"Could not save '{out_path}':\n{exc}")
             return False
+        finally:
+            self._saving_paths.discard(norm_out)
+            self._pending_external_changes.discard(norm_out)
 
         self.set_process_activity("export", False, f"Saved {os.path.basename(out_path)}")
 
@@ -1700,6 +1978,7 @@ class NoteProcessorWindow(QMainWindow):
         tab.tab_title = os.path.basename(out_path)
         tab.default_save_ext = ".md" if is_markdown else ".docx"
         tab.set_dirty(False)
+        self._readd_watched_path(out_path)
         self._refresh_tab_title(tab)
         self._update_format_badge(tab)
         self._add_recent_file(out_path)
@@ -1765,10 +2044,17 @@ class NoteProcessorWindow(QMainWindow):
             # Never authorize closing a dirty workbook after a single-sheet export.
             return False
         old_key = tab.file_path or f"sheet:{id(tab)}"
-        ok = tab.save_file(out_path)
+        norm_out = _resolve_norm_path(out_path)
+        self._saving_paths.add(norm_out)
+        try:
+            ok = tab.save_file(out_path)
+        finally:
+            self._saving_paths.discard(norm_out)
+            self._pending_external_changes.discard(norm_out)
         if ok:
             tab.saved_stamp = file_stamp(out_path)
             tab.tab_title = os.path.basename(out_path)  # type: ignore[attr-defined]
+            self._readd_watched_path(out_path)
             self._refresh_tab_title(tab)
             self._update_format_badge(tab)
             self._add_recent_file(out_path)
@@ -1975,7 +2261,7 @@ class NoteProcessorWindow(QMainWindow):
 
         try:
             payload = doc.get_payload_sync(strict=True)
-            md_text = doc.get_markdown_sync(include_deleted=False, include_comments=False)
+            md_text = doc.get_markdown_sync(include_deleted=False, include_comments=False, strict=True)
             if EXPORT_MANAGER_AVAILABLE and export_manager is not None:
                 try:
                     save_atomic(
@@ -2055,6 +2341,7 @@ class NoteProcessorWindow(QMainWindow):
                     self.set_process_activity("export", False, "")
             widget._mark_closed()
         self.tab_widget.removeTab(index)
+        self._sync_watched_files()
         if hasattr(self.ai_dock, "refresh_open_tabs"):
             self.ai_dock.refresh_open_tabs()
         widget.deleteLater()
@@ -2273,7 +2560,9 @@ class NoteProcessorWindow(QMainWindow):
     # ------------------------------------------------------------------ Ribbon Command & Action Routing
 
     def _handle_command(self, cmd: str, args: Any) -> None:
-        if cmd in ("undo", "redo"):
+        if cmd in ("ribbonUndo", "ribbonRedo"):
+            cmd = "undo" if cmd == "ribbonUndo" else "redo"
+        elif cmd in ("undo", "redo"):
             fw = QApplication.focusWidget() or self.focusWidget()
             if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit)):
                 in_proxy = False
@@ -2859,6 +3148,7 @@ class NoteProcessorWindow(QMainWindow):
             CommandEntry("file.new_doc", "New Word Document", "File", "Ctrl+N", lambda: self.new_document_tab(), "create blank document"),
             CommandEntry("file.new_sheet", "New Spreadsheet", "File", "Ctrl+Shift+N", lambda: self.new_spreadsheet_tab(), "create blank sheet excel"),
             CommandEntry("file.open", "Open File...", "File", "Ctrl+O", lambda: self.open_file(), "open docx markdown csv"),
+            CommandEntry("file.reload", "Reload from Disk", "File", "", self.reload_current_file, "reload refresh disk revert"),
             CommandEntry("file.save", "Save", "File", "Ctrl+S", self.save_file, "save document"),
             CommandEntry("file.save_docx", "Save As Word (.docx)...", "File", "Ctrl+Shift+S", lambda: self.save_file_as(".docx"), "export word"),
             CommandEntry("file.save_md", "Save As Markdown (.md)...", "File", "", lambda: self.save_file_as(".md"), "export markdown"),
@@ -3909,23 +4199,109 @@ class NoteProcessorWindow(QMainWindow):
             self.statusBar().showMessage(str(exc), 6000)
             return
         if selected:
-            # Never widen a selection to the whole document. Preserve paragraph boundaries.
-            before = selected.split("\n")
-            after = revised.replace("\r\n", "\n").split("\n")
-            ok = False
+            # Preserve paragraph boundaries where possible; fall back to AST diff preview if needed.
+            norm_selected = selected.replace("\r\n", "\n")
+            norm_revised = revised.replace("\r\n", "\n")
+            before = norm_selected.split("\n")
+            after = norm_revised.split("\n")
+            aligned_pairs: Optional[List[Tuple[str, str]]] = None
             if len(before) == len(after):
+                aligned_pairs = list(zip(before, after))
+            else:
+                collapsed_after = re.sub(r"\n{2,}", "\n", norm_revised).split("\n")
+                if len(before) == len(collapsed_after):
+                    aligned_pairs = list(zip(before, collapsed_after))
+                else:
+                    compact_before = [line for line in before if line != ""]
+                    compact_after = [line for line in after if line != ""]
+                    if compact_before and len(compact_before) == len(compact_after):
+                        pairs: List[Tuple[str, str]] = []
+                        after_iter = iter(compact_after)
+                        for b_line in before:
+                            if b_line == "":
+                                pairs.append(("", ""))
+                            else:
+                                pairs.append((b_line, next(after_iter)))
+                        aligned_pairs = pairs
+
+            ok = False
+            if aligned_pairs is not None:
                 hunks = []
-                for index, (old, new) in enumerate(zip(before, after)):
+                for index, (old, new) in enumerate(aligned_pairs):
                     if index:
                         hunks.append({"op": "equal", "text": "\n"})
                     hunks.extend(compute_track_change_hunks(old, new, author="AI Assistant"))
                 ok = doc.apply_ai_suggestion(hunks, replace_selection=True)
-            if not ok:
-                self.statusBar().showMessage(
-                    "Rewrite skipped. Select plain text with matching paragraph counts and retry.", 8000
+            if ok:
+                summary_msg = "Applied AI rewrite as Track Changes"
+            else:
+                try:
+                    payload = doc.get_payload_sync(strict=True)
+                except RuntimeError as exc:
+                    self.statusBar().showMessage(str(exc), 6000)
+                    return
+                blocks = list((payload.get("doc") or {}).get("content") or [])
+                sel_norm = re.sub(r"\s+", " ", norm_selected).strip()
+                match_span: Optional[Tuple[int, int]] = None
+                if sel_norm and blocks:
+                    block_texts = [re.sub(r"\s+", " ", _pm_block_plain_for_selection(b)).strip() for b in blocks]
+                    for start_i in range(len(blocks)):
+                        acc_parts: List[str] = []
+                        for end_j in range(start_i + 1, len(blocks) + 1):
+                            if block_texts[end_j - 1]:
+                                acc_parts.append(block_texts[end_j - 1])
+                            joined = " ".join(acc_parts)
+                            if joined == sel_norm:
+                                match_span = (start_i, end_j)
+                                break
+                            if len(joined) > len(sel_norm) and not sel_norm.startswith(joined):
+                                break
+                        if match_span is not None:
+                            break
+                if match_span is not None:
+                    s_idx, e_idx = match_span
+                    sub_payload = {
+                        "doc": {"type": "doc", "content": blocks[s_idx:e_idx]},
+                        "comments": [],
+                        "page_setup": payload.get("page_setup") or {},
+                    }
+                    diff_result = compute_ast_track_changes(
+                        sub_payload,
+                        revised,
+                        author="AI Assistant",
+                    )
+                    merged_blocks = list((diff_result.get("merged_doc") or {}).get("content") or [])
+                    target_merged_doc = {
+                        "type": "doc",
+                        "content": blocks[:s_idx] + merged_blocks + blocks[e_idx:],
+                    }
+                else:
+                    diff_result = compute_ast_track_changes(
+                        payload,
+                        revised,
+                        author="AI Assistant",
+                    )
+                    target_merged_doc = diff_result["merged_doc"]
+
+                if not self._headless:
+                    dlg = AIDiffPreviewDialog(
+                        diff_result,
+                        dark=is_dark_theme(self.settings),
+                        accent=self._active_accent(),
+                        parent=self,
+                    )
+                    if dlg.exec() != QDialog.DialogCode.Accepted:
+                        return
+                ok = doc.apply_structured_track_changes(target_merged_doc)
+                if not ok:
+                    self.statusBar().showMessage(
+                        "Rewrite skipped. Could not apply AI track changes to selection.", 8000
+                    )
+                    return
+                summary_msg = (
+                    f"Applied AI Track Changes "
+                    f"(+{diff_result['insertions_count']}/-{diff_result['deletions_count']})"
                 )
-                return
-            summary_msg = "Applied AI rewrite as Track Changes"
         else:
             try:
                 payload = doc.get_payload_sync(strict=True)
@@ -3991,6 +4367,7 @@ class NoteProcessorWindow(QMainWindow):
         }
 
         applied = 0
+        unanchored = 0
         last_cid: Optional[str] = None
         ai_author = "AI Assistant"
         ai_initials = comments_manager.make_initials(ai_author)
@@ -4029,11 +4406,19 @@ class NoteProcessorWindow(QMainWindow):
                 text = str(act.get("text") or "").strip()
                 if not text:
                     continue
+                res: Dict[str, Any] = {"ok": False, "commentId": new_cid, "quote": quote}
                 sel_text = (doc.get_selected_text_sync() or "").strip()
-                if sel_text and (not quote or quote.lower() == sel_text.lower()):
+                if quote:
+                    res = doc.add_comment_on_quote(new_cid, quote)
+                    if not res.get("ok") and sel_text and quote.lower() == sel_text.lower():
+                        res = doc.add_comment_on_selection(new_cid)
+                elif sel_text:
                     res = doc.add_comment_on_selection(new_cid)
-                    if res.get("ok") and not quote:
-                        quote = str(res.get("quote") or sel_text)
+                if res.get("ok") and not quote:
+                    quote = str(res.get("quote") or sel_text)
+                anchored = bool(res.get("ok"))
+                if not anchored:
+                    unanchored += 1
                 thread = {
                     "id": new_cid,
                     "author": ai_author,
@@ -4044,6 +4429,7 @@ class NoteProcessorWindow(QMainWindow):
                     "context": quote,
                     "in_table": False,
                     "resolved": False,
+                    "anchored": anchored,
                     "replies": [],
                 }
                 doc._comments.append(thread)
@@ -4060,7 +4446,10 @@ class NoteProcessorWindow(QMainWindow):
             self.comments_dock.tabs.setCurrentIndex(0)
             if last_cid:
                 self.comments_dock.highlight_comment(last_cid)
-            self.statusBar().showMessage(f"Applied {applied} AI comment update(s)", 4000)
+            msg = f"Applied {applied} AI comment update(s)"
+            if unanchored:
+                msg += f" ({unanchored} unanchored)"
+            self.statusBar().showMessage(msg, 4000)
         else:
             self.statusBar().showMessage("No matching comment threads found for AI comment updates.", 3500)
 
@@ -4211,6 +4600,23 @@ class NoteProcessorWindow(QMainWindow):
         if not started:
             self.set_process_activity("dictation", False)
             self.ribbon.setDictationState(False)
+
+    def _on_ai_reply_auto_read(self, reply_text: str) -> None:
+        text = str(reply_text or "").strip()
+        if not text:
+            return
+        if (
+            TTS_AVAILABLE
+            and self.tts_manager is not None
+            and bool(getattr(self.tts_manager.settings, "auto_read_ai_replies", False))
+            and (REVERB_TTS_AVAILABLE or self.tts_manager.settings.voice_id.startswith("windows:"))
+        ):
+            self.set_process_activity("dictation", True, "Reading AI reply...")
+            self.ribbon.setDictationState(True, "Reading AI reply...")
+            started = self.tts_manager.speak(text, clean_markdown=True, tag="ai_reply")
+            if not started:
+                self.set_process_activity("dictation", False)
+                self.ribbon.setDictationState(False)
 
     # ------------------------------------------------------------------ Theme & Zoom
 
@@ -4444,18 +4850,44 @@ class NoteProcessorWindow(QMainWindow):
             self._session_loaded = True
             if not state.caching_enabled:
                 return 0
+            active_fp = getattr(state, "active_file_path", None)
+            if not active_fp:
+                for t in state.tabs:
+                    if getattr(t, "current_mode", "") == "active" and getattr(t, "file_path", None):
+                        active_fp = t.file_path
+                        break
+            if not active_fp and 0 <= state.active_tab_index < len(state.tabs):
+                active_fp = getattr(state.tabs[state.active_tab_index], "file_path", None)
+            if not active_fp:
+                active_fp = self.settings.get("session_active_file_path")
+            target_active_norm = _resolve_norm_path(active_fp) if active_fp else ""
+
             for tab_st in state.tabs:
                 fp = getattr(tab_st, "file_path", None)
                 if fp and os.path.isfile(fp):
                     if self.open_file(fp) is not None:
                         opened += 1
-            if opened and 0 <= state.active_tab_index < self.tab_widget.count():
-                self.tab_widget.setCurrentIndex(state.active_tab_index)
+            if opened:
+                matched_idx = -1
+                if target_active_norm:
+                    for idx in range(self.tab_widget.count()):
+                        w = self.tab_widget.widget(idx)
+                        w_path = getattr(w, "file_path", None) or getattr(w, "source_file_path", None)
+                        if w_path and _resolve_norm_path(w_path) == target_active_norm:
+                            matched_idx = idx
+                            break
+                if matched_idx >= 0:
+                    self.tab_widget.setCurrentIndex(matched_idx)
+                elif 0 <= state.active_tab_index < self.tab_widget.count():
+                    self.tab_widget.setCurrentIndex(state.active_tab_index)
+            self._sync_watched_files()
         except Exception:
             return opened
         return opened
 
     def _save_session_tabs(self) -> None:
+        if self._cli_launch_mode:
+            return
         if self._headless or not SESSION_MANAGER_AVAILABLE or session_manager is None:
             return
         try:
@@ -4468,22 +4900,30 @@ class NoteProcessorWindow(QMainWindow):
             mgr.state.tabs = []
             cur_widget_idx = self.tab_widget.currentIndex()
             saved_active_idx = 0
+            active_file_path = ""
             for idx in range(self.tab_widget.count()):
                 w = self.tab_widget.widget(idx)
                 fp = getattr(w, "file_path", None)
                 if not fp:
                     continue
                 tab_type = "spreadsheet" if isinstance(w, QtSpreadsheetTab) else "document"
+                is_active = (idx == cur_widget_idx)
                 saved_idx = mgr.add_tab(
                     session_manager.TabState(
                         file_path=fp,
+                        current_mode="active" if is_active else "source",
                         is_modified=self._tab_is_modified(w),
                         tab_type=tab_type,
                     )
                 )
-                if idx == cur_widget_idx:
+                if is_active:
                     saved_active_idx = saved_idx
+                    active_file_path = _resolve_norm_path(fp)
             mgr.set_active_tab(saved_active_idx)
+            mgr.state.active_file_path = active_file_path  # type: ignore[attr-defined]
+            if self.settings.get("session_active_file_path", "") != active_file_path:
+                self.settings["session_active_file_path"] = active_file_path
+                self._persist_settings()
             mgr.save_session()
         except Exception:
             pass
@@ -4566,6 +5006,28 @@ class NoteProcessorWindow(QMainWindow):
                             event.ignore()
                             return
 
+        self._is_closing = True
+        timer = getattr(self, "_external_change_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        pending = getattr(self, "_pending_external_changes", None)
+        if pending is not None:
+            pending.clear()
+        watcher = getattr(self, "_file_watcher", None)
+        if watcher is not None:
+            try:
+                watched_files = list(watcher.files())
+                if watched_files:
+                    watcher.removePaths(watched_files)
+                watched_dirs = list(watcher.directories())
+                if watched_dirs:
+                    watcher.removePaths(watched_dirs)
+            except Exception:
+                pass
+
         self._save_session_tabs()
         if self.recovery:
             self.recovery.close()
@@ -4609,16 +5071,30 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     window = NoteProcessorWindow()
 
-    cli_files = [a for a in args[1:] if a and not a.startswith("-") and os.path.isfile(a)]
-    if cli_files:
+    raw_cli_paths = [a for a in args[1:] if a and not a.startswith("-")]
+    cli_files = [a for a in raw_cli_paths if os.path.isfile(a)]
+    missing_cli_files = [a for a in raw_cli_paths if not os.path.isfile(a)]
+
+    window._cli_launch_mode = bool(raw_cli_paths)
+    if raw_cli_paths:
+        opened_cli = 0
         for fp in cli_files:
-            window.open_file(fp)
+            if window.open_file(fp) is not None:
+                opened_cli += 1
+        if opened_cli == 0 and window.tab_widget.count() == 0:
+            window.new_document_tab()
     else:
         restored = window.restore_session_tabs()
         if restored == 0:
             window.new_document_tab()
 
     window.show()
+    if missing_cli_files:
+        QMessageBox.warning(
+            window,
+            "File Not Found",
+            "The following CLI file path(s) could not be found:\n" + "\n".join(missing_cli_files),
+        )
     window.recovery.offer()
     return int(app.exec())
 

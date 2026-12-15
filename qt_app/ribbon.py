@@ -564,11 +564,11 @@ class WordRibbon(QWidget):
         lay.addWidget(sep)
 
         self._qa_undo_btn = self._make_icon_btn("Undo", "undo", "Undo", shortcut="Ctrl+Z")
-        self._qa_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("undo", None))
+        self._qa_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("ribbonUndo", None))
         lay.addWidget(self._qa_undo_btn)
 
         self._qa_redo_btn = self._make_icon_btn("Redo", "redo", "Redo", shortcut="Ctrl+Y")
-        self._qa_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("redo", None))
+        self._qa_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("ribbonRedo", None))
         lay.addWidget(self._qa_redo_btn)
 
         lay.addStretch(1)
@@ -647,9 +647,9 @@ class WordRibbon(QWidget):
         row_h = QHBoxLayout()
         row_h.setSpacing(3)
         self._home_undo_btn = self._make_icon_btn("Undo", "undo", "Undo", shortcut="Ctrl+Z", size=(30, 26))
-        self._home_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("undo", None))
+        self._home_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("ribbonUndo", None))
         self._home_redo_btn = self._make_icon_btn("Redo", "redo", "Redo", shortcut="Ctrl+Y", size=(30, 26))
-        self._home_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("redo", None))
+        self._home_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("ribbonRedo", None))
         row_h.addWidget(self._home_undo_btn)
         row_h.addWidget(self._home_redo_btn)
         grp_hist.body_layout.addLayout(row_h)
@@ -1659,11 +1659,11 @@ class WordRibbon(QWidget):
         clip_top = QHBoxLayout()
         clip_top.setSpacing(3)
         self._sheet_undo_btn = self._make_icon_btn("Undo", "undo", "Undo", shortcut="Ctrl+Z")
-        self._sheet_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("undo", None))
+        self._sheet_undo_btn.clicked.connect(lambda: self.commandTriggered.emit("ribbonUndo", None))
         clip_top.addWidget(self._sheet_undo_btn)
 
         self._sheet_redo_btn = self._make_icon_btn("Redo", "redo", "Redo", shortcut="Ctrl+Y")
-        self._sheet_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("redo", None))
+        self._sheet_redo_btn.clicked.connect(lambda: self.commandTriggered.emit("ribbonRedo", None))
         clip_top.addWidget(self._sheet_redo_btn)
 
         clip_bot = QHBoxLayout()
