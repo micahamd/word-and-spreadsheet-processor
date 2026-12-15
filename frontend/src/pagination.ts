@@ -82,8 +82,10 @@ let currentPageRanges: PageRange[] = [{ page: 1, from: 0, to: 0 }];
 let activeEditorView: EditorView | null = null;
 let activeOptions: PaginationOptions | null = null;
 let pendingRafId: number | null = null;
+let typingDebounceId: number | null = null;
 let resizeDebounceId: number | null = null;
 let isDispatchingPagination = false;
+let suppressResizeUntil = 0;
 let lastSignature = '';
 
 export function setViewMode(mode: 'print' | 'continuous'): void {
@@ -240,14 +242,32 @@ function measureAndUpdate(view: EditorView): void {
     blockH: number;
   }
   const measuredBlocks: MeasuredBlock[] = [];
+  const defaultMarginsCache = new Map<string, { mt: number; mb: number }>();
   doc.forEach((node, offset) => {
     const typeName = node.type.name;
     const domNode = view.nodeDOM(offset);
     let blockH = 0;
     if (typeName !== 'pageBreak' && typeName !== 'sectionBreak' && domNode instanceof HTMLElement) {
-      const style = window.getComputedStyle(domNode);
-      const mt = parseFloat(style.marginTop) || 0;
-      const mb = parseFloat(style.marginBottom) || 0;
+      let mt = 0;
+      let mb = 0;
+      if (!domNode.hasAttribute('style')) {
+        const key = `${domNode.tagName}|${domNode.className}`;
+        let cached = defaultMarginsCache.get(key);
+        if (!cached) {
+          const style = window.getComputedStyle(domNode);
+          cached = {
+            mt: parseFloat(style.marginTop) || 0,
+            mb: parseFloat(style.marginBottom) || 0,
+          };
+          defaultMarginsCache.set(key, cached);
+        }
+        mt = cached.mt;
+        mb = cached.mb;
+      } else {
+        const style = window.getComputedStyle(domNode);
+        mt = parseFloat(style.marginTop) || 0;
+        mb = parseFloat(style.marginBottom) || 0;
+      }
       blockH = domNode.offsetHeight + mt + mb;
     }
     measuredBlocks.push({ node, offset, domNode, blockH });
@@ -434,6 +454,7 @@ function measureAndUpdate(view: EditorView): void {
     })
     .setMeta('addToHistory', false);
   isDispatchingPagination = true;
+  suppressResizeUntil = performance.now() + 250;
   try {
     view.dispatch(tr);
   } finally {
@@ -448,11 +469,25 @@ function measureAndUpdate(view: EditorView): void {
 }
 
 function scheduleMeasure(view: EditorView): void {
+  if (typingDebounceId !== null) {
+    window.clearTimeout(typingDebounceId);
+    typingDebounceId = null;
+  }
   if (pendingRafId !== null) return;
   pendingRafId = window.requestAnimationFrame(() => {
     pendingRafId = null;
     measureAndUpdate(view);
   });
+}
+
+function scheduleMeasureDebounced(view: EditorView, delayMs = 120): void {
+  if (typingDebounceId !== null) {
+    window.clearTimeout(typingDebounceId);
+  }
+  typingDebounceId = window.setTimeout(() => {
+    typingDebounceId = null;
+    scheduleMeasure(view);
+  }, delayMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -520,7 +555,7 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
           let resizeObserver: ResizeObserver | null = null;
           if (typeof ResizeObserver !== 'undefined') {
             resizeObserver = new ResizeObserver((entries) => {
-              if (isDispatchingPagination) return;
+              if (isDispatchingPagination || performance.now() < suppressResizeUntil) return;
               for (const entry of entries) {
                 const target = entry.target as HTMLElement | null;
                 if (target && target.closest?.('[data-pagination-widget="true"]')) {
@@ -532,7 +567,7 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
                 resizeDebounceId = window.setTimeout(() => {
                   resizeDebounceId = null;
                   scheduleMeasure(editorView);
-                }, 100);
+                }, 120);
                 break;
               }
             });
@@ -544,13 +579,17 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
           return {
             update(view, prevState) {
               if (!view.state.doc.eq(prevState.doc)) {
-                scheduleMeasure(view);
+                scheduleMeasureDebounced(view, 120);
               }
             },
             destroy() {
               if (pendingRafId !== null) {
                 window.cancelAnimationFrame(pendingRafId);
                 pendingRafId = null;
+              }
+              if (typingDebounceId !== null) {
+                window.clearTimeout(typingDebounceId);
+                typingDebounceId = null;
               }
               if (resizeDebounceId !== null) {
                 window.clearTimeout(resizeDebounceId);

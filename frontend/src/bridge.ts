@@ -14,6 +14,9 @@ export interface QtWebChannelBridge {
   notifyAddDictionaryWord?: (word: string) => void;
   notifyRulerMarginsChanged?: (leftIn: number, rightIn: number) => void;
   notifyHeaderFooterChanged?: (headerText: string, footerText: string) => void;
+  notifyOpenLink?: (href: string) => void;
+  notifyEditLinkRequested?: (payloadJson: string) => void;
+  notifySpellSuggestionsRequest?: (word: string) => void;
   [key: string]: ((...args: any[]) => void) | undefined;
 }
 
@@ -165,4 +168,23 @@ export function notifyRulerMarginsChanged(leftIn: number, rightIn: number): void
 
 export function notifyHeaderFooterChanged(headerText: string, footerText: string): void {
   invokeBridge('notifyHeaderFooterChanged', String(headerText ?? ''), String(footerText ?? ''));
+}
+
+export function notifyOpenLink(href: string): void {
+  const cleaned = String(href || '').trim();
+  if (!cleaned) return;
+  invokeBridge('notifyOpenLink', cleaned);
+}
+
+export function notifyEditLinkRequested(href: string, text: string): void {
+  invokeBridge(
+    'notifyEditLinkRequested',
+    JSON.stringify({ href: String(href || ''), text: String(text || '') })
+  );
+}
+
+export function notifySpellSuggestionsRequest(word: string): void {
+  const cleaned = String(word || '').trim();
+  if (!cleaned) return;
+  invokeBridge('notifySpellSuggestionsRequest', cleaned);
 }

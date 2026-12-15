@@ -1281,6 +1281,33 @@ def _parse_field_seq(instr: str) -> Optional[str]:
     return lbl if lbl.lower() in ('figure', 'table', 'equation') else None
 
 
+def _parse_field_hyperlink(instr: str) -> str:
+    """Extract href from a legacy Word HYPERLINK field instruction string."""
+    s = (instr or '').strip()
+    if not re.match(r'^HYPERLINK(?:\s|$)', s, re.IGNORECASE):
+        return ''
+    rest = s[len('HYPERLINK'):].strip()
+    url = ''
+    if rest and not rest.startswith('\\'):
+        m_url = re.match(r'^(?:"([^"]+)"|([^\s\\]+))', rest)
+        if m_url:
+            url = (m_url.group(1) or m_url.group(2) or '').strip()
+            rest = rest[m_url.end():].strip()
+    anchor = ''
+    m_anchor = re.search(r'(?:^|\s)\\l\s+(?:"([^"]+)"|([^\s\\]+))', rest, re.IGNORECASE)
+    if m_anchor:
+        anchor = (m_anchor.group(1) or m_anchor.group(2) or '').strip()
+    if url and anchor:
+        if '#' not in url:
+            return f'{url}#{anchor}'
+        return url
+    if url:
+        return url
+    if anchor:
+        return f'#{anchor}'
+    return ''
+
+
 def _parse_paragraph_segments(
     p_el: etree._Element,
     zf: zipfile.ZipFile,
@@ -1297,7 +1324,7 @@ def _parse_paragraph_segments(
     field_stack: List[Dict[str, Any]] = []
 
     def _emit_inline(node: dict):
-        if field_stack and field_stack[-1]['in_result'] and field_stack[-1]['kind'] in ('REF', 'SEQ'):
+        if field_stack and field_stack[-1]['in_result'] and field_stack[-1]['kind'] in ('REF', 'SEQ', 'HYPERLINK'):
             field_stack[-1]['result_nodes'].append(node)
         else:
             segments[-1].append(node)
@@ -1333,6 +1360,8 @@ def _parse_paragraph_segments(
                             top['kind'] = 'REF'
                         elif _parse_field_seq(top['instr']):
                             top['kind'] = 'SEQ'
+                        elif _parse_field_hyperlink(top['instr']):
+                            top['kind'] = 'HYPERLINK'
                 elif ftype == 'end':
                     if field_stack:
                         frame = field_stack.pop()
@@ -1356,7 +1385,13 @@ def _parse_paragraph_segments(
                                     n.get('text', '') for n in frame['result_nodes'] if n.get('type') == 'text'
                                 ).strip()
                                 seq_infos_out.append((seq_lbl, _safe_int(num_txt)))
+                            hl_href = _parse_field_hyperlink(frame['instr'])
                             for rn in frame['result_nodes']:
+                                if hl_href and rn.get('type') == 'text':
+                                    marks = list(rn.get('marks') or [])
+                                    if not any(m.get('type') == 'link' for m in marks):
+                                        marks.append({'type': 'link', 'attrs': {'href': hl_href}})
+                                    rn = {**rn, 'marks': _dedupe_marks(marks)}
                                 _emit_inline(rn)
                 continue
             if tag == _wtag('instrText'):
@@ -1511,7 +1546,14 @@ def _parse_paragraph_segments(
                 if seq_lbl and seq_infos_out is not None:
                     num_txt = ''.join(t.text or '' for t in child.findall(f'.//{_wtag("t")}')).strip()
                     seq_infos_out.append((seq_lbl, _safe_int(num_txt)))
-                _walk_container(child, extra_marks)
+                hl_href = _parse_field_hyperlink(instr_s)
+                if hl_href:
+                    link_marks = list(extra_marks)
+                    if not any(m.get('type') == 'link' for m in link_marks):
+                        link_marks.append({'type': 'link', 'attrs': {'href': hl_href}})
+                    _walk_container(child, link_marks)
+                else:
+                    _walk_container(child, extra_marks)
             elif tag in (_wtag('sdt'), _wtag('sdtContent'), _wtag('smartTag')):
                 _walk_container(child, extra_marks)
 

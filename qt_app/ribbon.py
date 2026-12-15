@@ -233,6 +233,8 @@ class WordRibbon(QWidget):
         self._current_sheet_text_color = "#0f172a"
         self._current_sheet_fill_color = "#fef08a"
         self._expanded_tab_height = 156
+        self._last_table_style: Optional[str] = None
+        self._last_view_mode: Optional[str] = None
         self._icon_bindings: List[Tuple[QToolButton, str, int]] = []
 
         root = QVBoxLayout(self)
@@ -1147,8 +1149,10 @@ class WordRibbon(QWidget):
         btn_link = self._make_compact_btn(
             "Hyperlink",
             "hyperlink",
-            "Insert or Edit Hyperlink",
+            "Insert or Edit Hyperlink — Ctrl+Click links in the document to open them",
+            shortcut="Ctrl+Shift+K",
         )
+        self._link_btn = btn_link
         btn_link.clicked.connect(lambda: self.actionTriggered.emit("insert_link", None))
 
         btn_math = self._make_compact_btn(
@@ -2508,21 +2512,26 @@ class WordRibbon(QWidget):
 
         if "tableStyle" in state:
             tstyle = str(state.get("tableStyle") or "").strip()
-            self._table_style_group.blockSignals(True)
-            self._table_style_group.setExclusive(False)
-            try:
-                for sk, act in self._table_style_actions.items():
-                    act.blockSignals(True)
-                    try:
-                        act.setChecked(sk == tstyle)
-                    finally:
-                        act.blockSignals(False)
-            finally:
-                self._table_style_group.setExclusive(True)
-                self._table_style_group.blockSignals(False)
+            if tstyle != self._last_table_style:
+                self._last_table_style = tstyle
+                self._table_style_group.blockSignals(True)
+                self._table_style_group.setExclusive(False)
+                try:
+                    for sk, act in self._table_style_actions.items():
+                        act.blockSignals(True)
+                        try:
+                            act.setChecked(sk == tstyle)
+                        finally:
+                            act.blockSignals(False)
+                finally:
+                    self._table_style_group.setExclusive(True)
+                    self._table_style_group.blockSignals(False)
 
         if "viewMode" in state:
-            self.syncViewMode(str(state["viewMode"]))
+            vm = str(state["viewMode"])
+            if vm != self._last_view_mode:
+                self._last_view_mode = vm
+                self.syncViewMode(vm)
 
     def syncPageSetup(self, setup: Dict[str, Any]) -> None:
         """Synchronize Layout & View tab combos from a page_setup dictionary."""

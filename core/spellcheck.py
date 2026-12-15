@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import os
@@ -596,6 +597,8 @@ class OfflineSpellChecker:
         )
         self._prefer_native = bool(prefer_native)
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._io_executor: Optional[ThreadPoolExecutor] = None
         self._local = threading.local()
         self._ignored_words: Set[str] = set()
         self._custom_words: Set[str] = set()
@@ -619,30 +622,54 @@ class OfflineSpellChecker:
         except Exception:
             pass
 
-    def _save_custom_dictionary_locked(self) -> bool:
-        try:
-            self.dictionary_path.parent.mkdir(parents=True, exist_ok=True)
-            sorted_words = sorted(self._custom_words)
-            fd, tmp_path = tempfile.mkstemp(
-                dir=str(self.dictionary_path.parent),
-                prefix=".markitdown_dict_",
-                suffix=".tmp",
-            )
+    def _write_custom_dictionary(self, sorted_words: List[str]) -> bool:
+        with self._io_lock:
             try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                    for w in sorted_words:
-                        fh.write(w + "\n")
-                os.replace(tmp_path, str(self.dictionary_path))
-                return True
-            except Exception:
+                self.dictionary_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=str(self.dictionary_path.parent),
+                    prefix=".markitdown_dict_",
+                    suffix=".tmp",
+                )
                 try:
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                        for w in sorted_words:
+                            fh.write(w + "\n")
+                    os.replace(tmp_path, str(self.dictionary_path))
+                    return True
                 except Exception:
-                    pass
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.unlink(tmp_path)
+                    except Exception:
+                        pass
+                    return False
+            except Exception:
                 return False
-        except Exception:
-            return False
+
+    def _save_custom_dictionary_locked(self) -> bool:
+        sorted_words = sorted(self._custom_words)
+        return self._write_custom_dictionary(sorted_words)
+
+    def _schedule_async_save_locked(self) -> None:
+        if self._io_executor is None:
+            self._io_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="np_dict_io",
+            )
+
+        def _bg_save() -> None:
+            with self._lock:
+                snapshot = sorted(self._custom_words)
+            self._write_custom_dictionary(snapshot)
+
+        self._io_executor.submit(_bg_save)
+
+    def _evict_word_caches_locked(self, cleaned_lower: str) -> None:
+        for k in [key for key in self._correct_cache if key.lower() == cleaned_lower]:
+            del self._correct_cache[k]
+        for k in [key for key in self._suggest_cache if key[0].lower() == cleaned_lower]:
+            del self._suggest_cache[k]
 
     def _clear_caches_locked(self) -> None:
         self._correct_cache.clear()
@@ -914,9 +941,9 @@ class OfflineSpellChecker:
 
         return suggestions[:limit]
 
-    # -- Internal locked operations ----------------------------------------
+    # -- Internal thread-safe operations (COM runs outside self._lock) -----
 
-    def _is_word_correct_locked(self, word: str) -> bool:
+    def _is_word_correct_unlocked(self, word: str) -> bool:
         cleaned = _clean_word(word)
         if _is_ignored_token(cleaned):
             return True
@@ -924,23 +951,26 @@ class OfflineSpellChecker:
         normalized = _normalize_apostrophes(cleaned)
         lower = normalized.lower()
 
-        if lower in self._custom_words or lower in self._ignored_words:
-            return True
-
-        cached = self._correct_cache.get(normalized)
-        if cached is not None:
-            return cached
+        with self._lock:
+            if lower in self._custom_words or lower in self._ignored_words:
+                return True
+            cached = self._correct_cache.get(normalized)
+            if cached is not None:
+                return cached
 
         com_res = self._com_is_word_correct(normalized)
-        if com_res is not None:
-            result = com_res
-        else:
-            result = self._in_fallback_lexicon_locked(lower)
 
-        self._correct_cache[normalized] = result
-        return result
+        with self._lock:
+            if lower in self._custom_words or lower in self._ignored_words:
+                return True
+            if com_res is not None:
+                result = com_res
+            else:
+                result = self._in_fallback_lexicon_locked(lower)
+            self._correct_cache[normalized] = result
+            return result
 
-    def _suggest_locked(self, word: str, limit: int = 6) -> List[str]:
+    def _suggest_unlocked(self, word: str, limit: int = 6) -> List[str]:
         if limit <= 0:
             return []
         cleaned = _clean_word(word)
@@ -949,60 +979,78 @@ class OfflineSpellChecker:
 
         normalized = _normalize_apostrophes(cleaned)
         cache_key = (normalized, limit)
-        cached = self._suggest_cache.get(cache_key)
-        if cached is not None:
-            return list(cached)
+        with self._lock:
+            cached = self._suggest_cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
 
         raw_suggestions = self._com_suggest(normalized, limit)
-        if raw_suggestions is None:
-            raw_suggestions = self._fallback_suggest_locked(normalized, limit)
 
-        formatted: List[str] = []
-        seen: Set[str] = set()
-        for item in raw_suggestions:
-            adj = _apply_leading_case(item, cleaned)
-            key = adj.lower()
-            if key not in seen:
-                seen.add(key)
-                formatted.append(adj)
-            if len(formatted) >= limit:
-                break
+        with self._lock:
+            if raw_suggestions is None:
+                raw_suggestions = self._fallback_suggest_locked(normalized, limit)
 
-        self._suggest_cache[cache_key] = list(formatted)
-        return formatted
+            formatted: List[str] = []
+            seen: Set[str] = set()
+            for item in raw_suggestions:
+                adj = _apply_leading_case(item, cleaned)
+                key = adj.lower()
+                if key not in seen:
+                    seen.add(key)
+                    formatted.append(adj)
+                if len(formatted) >= limit:
+                    break
+
+            self._suggest_cache[cache_key] = list(formatted)
+            return formatted
 
     # -- Public API --------------------------------------------------------
 
     def is_word_correct(self, word: str) -> bool:
         """Return True if the word is valid, ignored, or in the custom dictionary."""
-        with self._lock:
-            return self._is_word_correct_locked(word)
+        return self._is_word_correct_unlocked(word)
 
     def suggest(self, word: str, limit: int = 6) -> List[str]:
         """Return up to `limit` spelling suggestions, preserving leading capitalization."""
-        with self._lock:
-            return self._suggest_locked(word, limit=limit)
+        return self._suggest_unlocked(word, limit=limit)
+
+    def check_words_fast(self, words: Iterable[str]) -> List[str]:
+        """Check an iterable of words without generating suggestions (high-speed batch check)."""
+        misspelled: List[str] = []
+        seen: Set[str] = set()
+        for raw in words:
+            if not isinstance(raw, str) or raw in seen:
+                continue
+            seen.add(raw)
+            if not self._is_word_correct_unlocked(raw):
+                misspelled.append(raw)
+        return misspelled
 
     def check_words(self, words: Iterable[str]) -> Dict[str, List[str]]:
         """Check an iterable of words and return {word: [suggestions...]} for misspelled words."""
         results: Dict[str, List[str]] = {}
-        with self._lock:
-            for raw in words:
-                if not isinstance(raw, str) or raw in results:
-                    continue
-                if not self._is_word_correct_locked(raw):
-                    results[raw] = self._suggest_locked(raw, limit=6)
+        seen: Set[str] = set()
+        for raw in words:
+            if not isinstance(raw, str) or raw in seen:
+                continue
+            seen.add(raw)
+            if not self._is_word_correct_unlocked(raw):
+                results[raw] = self._suggest_unlocked(raw, limit=6)
         return results
 
-    def add_to_dictionary(self, word: str) -> bool:
-        """Add a word to the persistent custom dictionary and return True if saved."""
+    def add_to_dictionary(self, word: str, async_save: bool = False) -> bool:
+        """Add a word to the persistent custom dictionary without evicting unrelated cached words."""
         cleaned = _normalize_apostrophes(_clean_word(word)).lower()
         if not cleaned:
             return False
         with self._lock:
             self._custom_words.add(cleaned)
-            self._clear_caches_locked()
-            return self._save_custom_dictionary_locked()
+            self._evict_word_caches_locked(cleaned)
+            if async_save:
+                self._schedule_async_save_locked()
+                return True
+            snapshot = sorted(self._custom_words)
+        return self._write_custom_dictionary(snapshot)
 
     def ignore_word(self, word: str) -> None:
         """Ignore a word for the current session only."""
@@ -1011,7 +1059,7 @@ class OfflineSpellChecker:
             return
         with self._lock:
             self._ignored_words.add(cleaned)
-            self._clear_caches_locked()
+            self._evict_word_caches_locked(cleaned)
 
     def remove_from_dictionary(self, word: str) -> bool:
         """Remove a word from the persistent custom dictionary."""
@@ -1022,8 +1070,9 @@ class OfflineSpellChecker:
             if cleaned not in self._custom_words:
                 return False
             self._custom_words.remove(cleaned)
-            self._clear_caches_locked()
-            return self._save_custom_dictionary_locked()
+            self._evict_word_caches_locked(cleaned)
+            snapshot = sorted(self._custom_words)
+        return self._write_custom_dictionary(snapshot)
 
     def get_custom_words(self) -> List[str]:
         """Return a sorted list of words stored in the custom dictionary."""

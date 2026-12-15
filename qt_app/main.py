@@ -300,6 +300,56 @@ class _MathInputDialog(QDialog):
         return self.latex_edit.toPlainText().strip(), bool(self.block_rb.isChecked())
 
 
+class _HyperlinkDialog(QDialog):
+    """Insert or edit a document hyperlink with display text, URL, and remove option."""
+
+    def __init__(
+        self,
+        href: str = "",
+        text: str = "",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Hyperlink" if href else "Insert Hyperlink")
+        self.setMinimumWidth(420)
+        self.removed: bool = False
+
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.text_edit = QLineEdit(str(text or ""), self)
+        self.text_edit.setPlaceholderText("Text to display (optional — uses URL if blank)")
+        form.addRow("Display Text:", self.text_edit)
+
+        self.url_edit = QLineEdit(str(href or ""), self)
+        self.url_edit.setPlaceholderText("https://example.com, mailto:user@host, or #Heading")
+        form.addRow("Address / URL:", self.url_edit)
+
+        lay.addLayout(form)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        if href:
+            rm_btn = btns.addButton("Remove Link", QDialogButtonBox.ButtonRole.DestructiveRole)
+            rm_btn.clicked.connect(self._on_remove_clicked)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+        self.url_edit.setFocus()
+        if href:
+            self.url_edit.selectAll()
+
+    def _on_remove_clicked(self) -> None:
+        self.removed = True
+        self.accept()
+
+    def values(self) -> Tuple[str, str, bool]:
+        return self.url_edit.text().strip(), self.text_edit.text().strip(), bool(self.removed)
+
+
 class _HeaderFooterDialog(QDialog):
     """Configure document header, footer, and page numbering visibility."""
 
@@ -505,6 +555,7 @@ class NoteProcessorWindow(QMainWindow):
         self._theme_apply_pending: bool = False
         self._active_processes: Dict[str, str] = {}
         self._active_context_menu: Optional[QMenu] = None
+        self._last_tc_state: Optional[Tuple[bool, int]] = None
         self._is_closing: bool = False
         self._file_watcher = QFileSystemWatcher(self)
         self._file_watcher.fileChanged.connect(self._on_watched_file_changed)
@@ -756,6 +807,7 @@ class NoteProcessorWindow(QMainWindow):
         )
         insert_menu.addSeparator()
         act_link = QAction("Hyper&link...", self)
+        act_link.setShortcut(QKeySequence("Ctrl+Shift+K"))
         act_link.triggered.connect(lambda: self._handle_action("insert_link", None))
         insert_menu.addAction(act_link)
         insert_menu.addAction(
@@ -1197,12 +1249,16 @@ class NoteProcessorWindow(QMainWindow):
             pass
 
     def _update_tc_badge(self, enabled: bool, count: int = 0) -> None:
+        self._last_tc_state = (bool(enabled), int(count))
         state_txt = "ON" if enabled else "OFF"
         suffix = f" ({count})" if count > 0 else ""
-        self.tc_badge_label.setText(f"Track Changes: {state_txt}{suffix}")
-        self.act_track_changes.blockSignals(True)
-        self.act_track_changes.setChecked(bool(enabled))
-        self.act_track_changes.blockSignals(False)
+        badge_txt = f"Track Changes: {state_txt}{suffix}"
+        if self.tc_badge_label.text() != badge_txt:
+            self.tc_badge_label.setText(badge_txt)
+        if self.act_track_changes.isChecked() != bool(enabled):
+            self.act_track_changes.blockSignals(True)
+            self.act_track_changes.setChecked(bool(enabled))
+            self.act_track_changes.blockSignals(False)
 
     def _sync_status_view_mode(self, mode: str) -> None:
         is_cont = str(mode or "print").strip().lower() == "continuous"
@@ -1292,13 +1348,29 @@ class NoteProcessorWindow(QMainWindow):
         tab.statsUpdated.connect(lambda st, t=tab: self._on_word_stats(t, st))
         tab.trackChangesUpdated.connect(lambda ch, t=tab: self._on_word_track_changes(t, ch))
         tab.commentClicked.connect(lambda cid, t=tab: self._on_word_comment_clicked(t, cid))
-        if hasattr(tab, "dictionaryUpdated"):
+        if hasattr(tab, "dictionaryWordAdded"):
+            tab.dictionaryWordAdded.connect(self._on_dictionary_word_added)
+        elif hasattr(tab, "dictionaryUpdated"):
             tab.dictionaryUpdated.connect(self._on_dictionary_updated)
+        if hasattr(tab, "editLinkRequested"):
+            tab.editLinkRequested.connect(
+                lambda href, txt, t=tab: self._open_hyperlink_dialog(
+                    t, prefill_href=href, prefill_text=txt
+                )
+            )
         tab.contextMenuRequested.connect(
             lambda pos, t=tab: self._show_word_context_menu(t, pos)
         )
         if hasattr(tab, "fileUrlsDropped"):
             tab.fileUrlsDropped.connect(self._on_file_urls_dropped)
+
+    def _on_dictionary_word_added(self, word: str) -> None:
+        cleaned = str(word or "").strip()
+        if not cleaned:
+            return
+        for wtab in self._iter_word_tabs():
+            if hasattr(wtab, "accept_dictionary_word"):
+                wtab.accept_dictionary_word(cleaned)
 
     def _on_dictionary_updated(self) -> None:
         for wtab in self._iter_word_tabs():
@@ -2506,8 +2578,11 @@ class NoteProcessorWindow(QMainWindow):
         self.ribbon.syncSelectionState(state)
         tc_on = bool(state.get("trackChangesEnabled", tab._track_changes_enabled))
         tab._track_changes_enabled = tc_on
-        self.comments_dock.set_track_changes_enabled(tc_on)
-        self._update_tc_badge(tc_on, len(tab._track_changes))
+        tc_key = (tc_on, len(tab._track_changes))
+        if tc_key != self._last_tc_state:
+            self._last_tc_state = tc_key
+            self.comments_dock.set_track_changes_enabled(tc_on)
+            self._update_tc_badge(tc_on, len(tab._track_changes))
 
         if cur_page is not None or total_pages is not None:
             cached = self._tab_stats.get(id(tab)) or {}
@@ -2515,9 +2590,9 @@ class NoteProcessorWindow(QMainWindow):
             chars = int(cached.get("chars") or 0)
             pages = max(1, int(cached.get("pages") or 1))
             cp = max(1, min(pages, int(cached.get("currentPage") or 1)))
-            self.stats_label.setText(
-                f"Page {cp} of {pages} | Words: {words:,} | Chars: {chars:,}"
-            )
+            stats_txt = f"Page {cp} of {pages} | Words: {words:,} | Chars: {chars:,}"
+            if self.stats_label.text() != stats_txt:
+                self.stats_label.setText(stats_txt)
 
     def _on_word_outline(self, tab: WordDocumentTab, outline: list) -> None:
         self._tab_outlines[id(tab)] = list(outline or [])
@@ -2537,9 +2612,9 @@ class NoteProcessorWindow(QMainWindow):
         chars = int(merged.get("chars") or 0)
         pages = max(1, int(merged.get("pages") or 1))
         cur_page = max(1, min(pages, int(merged.get("currentPage") or 1)))
-        self.stats_label.setText(
-            f"Page {cur_page} of {pages} | Words: {words:,} | Chars: {chars:,}"
-        )
+        stats_txt = f"Page {cur_page} of {pages} | Words: {words:,} | Chars: {chars:,}"
+        if self.stats_label.text() != stats_txt:
+            self.stats_label.setText(stats_txt)
         merged_stats = {**merged, **dict(tab._page_setup)}
         merged_stats["pages"] = pages
         merged_stats["currentPage"] = cur_page
@@ -2824,17 +2899,7 @@ class NoteProcessorWindow(QMainWindow):
                 if latex:
                     doc.insert_math(latex, block=is_blk)
         elif action == "insert_link":
-            url, ok = QInputDialog.getText(
-                self,
-                "Insert Hyperlink",
-                "Enter URL (leave blank to remove existing link):",
-            )
-            if ok:
-                cleaned = url.strip()
-                if cleaned:
-                    doc.exec_cmd("setLink", {"href": cleaned})
-                else:
-                    doc.exec_cmd("unsetLink", None)
+            self._open_hyperlink_dialog(doc)
         elif action == "add_comment":
             self._add_comment_to_word_tab(doc)
         elif action == "prev_comment":
@@ -3126,6 +3191,32 @@ class NoteProcessorWindow(QMainWindow):
         if target_id and hasattr(doc, "insert_cross_ref"):
             doc.insert_cross_ref(target_id)
 
+    def _open_hyperlink_dialog(
+        self,
+        doc: WordDocumentTab,
+        prefill_href: str = "",
+        prefill_text: str = "",
+    ) -> None:
+        href = str(prefill_href or "").strip()
+        text = str(prefill_text or "").strip()
+        if not href and not text and doc.is_ready:
+            snap = doc.get_context_snapshot_sync()
+            if isinstance(snap, dict):
+                href = str(snap.get("linkHref") or "").strip()
+                text = str(snap.get("linkText") or snap.get("selectedText") or "").strip()
+
+        dlg = _HyperlinkDialog(href=href, text=text, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new_href, new_text, removed = dlg.values()
+        if removed or not new_href:
+            doc.exec_cmd("unsetLink", None)
+        else:
+            args: Dict[str, Any] = {"href": new_href}
+            if new_text or not href:
+                args["text"] = new_text
+            doc.exec_cmd("setLink", args)
+
     def _open_command_palette(self) -> None:
         doc = self._current_word_tab()
         selected_text = doc.get_selected_text_sync() if doc is not None else ""
@@ -3217,6 +3308,8 @@ class NoteProcessorWindow(QMainWindow):
                 # Insert
                 CommandEntry("insert.table", "Insert Table...", "Insert", "", lambda: self._handle_action("insert_table", None), "grid"),
                 CommandEntry("insert.image", "Insert Picture...", "Insert", "", lambda: self._handle_action("insert_image", None), "image photo"),
+                CommandEntry("insert.hyperlink", "Insert / Edit Hyperlink...", "Insert", "Ctrl+Shift+K", lambda: self._handle_action("insert_link", None), "link url web address"),
+                CommandEntry("insert.remove_hyperlink", "Remove Hyperlink", "Insert", "", lambda: self._handle_command("unsetLink", None), "unlink remove link"),
                 CommandEntry("insert.shape_hline", "Insert Horizontal Line", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "hline", "width": 480, "height": 18}), "shape line divider rule"),
                 CommandEntry("insert.shape_vline", "Insert Vertical Line", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "vline", "width": 20, "height": 140, "wrap": "left", "align": "left"}), "shape vertical line divider"),
                 CommandEntry("insert.shape_sig", "Insert Signature Line", "Insert", "", lambda: self._handle_action("insert_shape", {"shapeType": "hline", "width": 260, "height": 18, "align": "left", "label": "Signature"}), "shape line contract signature form"),
@@ -3803,8 +3896,16 @@ class NoteProcessorWindow(QMainWindow):
 
         misspelled = str(snap.get("misspelledWord") or "").strip()
         sugs = [str(s) for s in (snap.get("spellSuggestions") or []) if str(s).strip()]
+        if misspelled and not sugs:
+            try:
+                sugs = [str(s) for s in get_spell_checker().suggest(misspelled, limit=6) if str(s).strip()]
+            except Exception:
+                sugs = []
         s_from = snap.get("spellFrom")
         s_to = snap.get("spellTo")
+        in_link = bool(snap.get("inLink") or snap.get("linkHref"))
+        link_href = str(snap.get("linkHref") or "").strip()
+        link_text = str(snap.get("linkText") or "")
         in_image = bool(snap.get("inImage"))
         img_attrs = snap.get("imageAttrs") if isinstance(snap.get("imageAttrs"), dict) else {}
         in_shape = bool(snap.get("inShape"))
@@ -3819,8 +3920,8 @@ class NoteProcessorWindow(QMainWindow):
                     doc.replace_range_text(int(s_from), int(s_to), replacement)
 
             def _add_to_dict(word: str = misspelled) -> None:
-                get_spell_checker().add_to_dictionary(word)
-                self._on_dictionary_updated()
+                get_spell_checker().add_to_dictionary(word, async_save=True)
+                self._on_dictionary_word_added(word)
 
             if sugs:
                 for sug in sugs:
@@ -3995,6 +4096,27 @@ class NoteProcessorWindow(QMainWindow):
             menu.addSeparator()
 
         # Clipboard actions
+        if in_link and link_href:
+            def _open_link(u: str = link_href, t: WordDocumentTab = doc) -> None:
+                if u.startswith("#"):
+                    t._run_js(f"window.editorAPI && window.editorAPI.openLink({json.dumps(u)});")
+                else:
+                    t._on_open_link_requested(u)
+
+            menu.addAction("Open Hyperlink", _open_link)
+            menu.addAction(
+                "Edit Hyperlink...",
+                lambda _chk=False, t=doc, u=link_href, tx=link_text: self._open_hyperlink_dialog(
+                    t, prefill_href=u, prefill_text=tx
+                ),
+            )
+            menu.addAction(
+                "Copy Link Address",
+                lambda _chk=False, u=link_href: QApplication.clipboard().setText(u),
+            )
+            menu.addAction("Remove Hyperlink", lambda: doc.exec_cmd("unsetLink", None))
+            menu.addSeparator()
+
         act_cut = menu.addAction(
             "Cut",
             lambda: doc.trigger_web_action(QWebEnginePage.WebAction.Cut),
@@ -4064,6 +4186,11 @@ class NoteProcessorWindow(QMainWindow):
 
         # Review actions
         menu.addSeparator()
+        if not in_link:
+            menu.addAction(
+                "Insert Hyperlink...",
+                lambda _chk=False, t=doc: self._open_hyperlink_dialog(t),
+            )
         menu.addAction("Add Comment...", lambda: self._add_comment_to_word_tab(doc))
         if active_tc_id:
             menu.addAction(
@@ -5064,6 +5191,7 @@ class NoteProcessorWindow(QMainWindow):
             "Ctrl+F: Find & Replace\n"
             "Ctrl+P: Print Preview\n"
             "Ctrl+Shift+P: Print\n"
+            "Ctrl+Shift+K: Insert / Edit Hyperlink\n"
             "Ctrl+K: Command Palette\n"
             "Ctrl+B / I / U: Bold / Italic / Underline\n"
             "Ctrl+Z / Y: Undo / Redo\n"
@@ -5182,7 +5310,8 @@ class NoteProcessorWindow(QMainWindow):
 
 def main(argv: Optional[List[str]] = None) -> int:
     """Application entrypoint; registers ``app://`` scheme before QApplication creation."""
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu-rasterization")
+    if os.environ.get("MARKITDOWN_DISABLE_GPU_RASTER") == "1":
+        os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu-rasterization")
     register_app_scheme()
 
     args = list(sys.argv if argv is None else argv)

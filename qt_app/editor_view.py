@@ -28,6 +28,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QContextMenuEvent,
+    QDesktopServices,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
@@ -197,9 +198,12 @@ class EditorBridge(QObject):
     trackChangesUpdated = Signal(list)
     commentClicked = Signal(str)
     spellcheckRequested = Signal(str)
+    spellSuggestionsRequested = Signal(str)
     addDictionaryWordRequested = Signal(str)
     rulerMarginsChanged = Signal(float, float)
     headerFooterChanged = Signal(str, str)
+    openLinkRequested = Signal(str)
+    editLinkRequested = Signal(str, str)
 
     @staticmethod
     def _parse_json(payload_json: str, expected_type: type) -> Any:
@@ -256,6 +260,12 @@ class EditorBridge(QObject):
         self.spellcheckRequested.emit(str(words_json or "[]"))
 
     @Slot(str)
+    def notifySpellSuggestionsRequest(self, word: str) -> None:
+        cleaned = str(word or "").strip()
+        if cleaned:
+            self.spellSuggestionsRequested.emit(cleaned)
+
+    @Slot(str)
     def notifyAddDictionaryWord(self, word: str) -> None:
         cleaned = str(word or "").strip()
         if cleaned:
@@ -274,18 +284,54 @@ class EditorBridge(QObject):
     def notifyHeaderFooterChanged(self, header_text: str, footer_text: str) -> None:
         self.headerFooterChanged.emit(str(header_text or ""), str(footer_text or ""))
 
+    @Slot(str)
+    def notifyOpenLink(self, href: str) -> None:
+        cleaned = str(href or "").strip()
+        if cleaned:
+            self.openLinkRequested.emit(cleaned)
+
+    @Slot(str)
+    def notifyEditLinkRequested(self, payload_json: str) -> None:
+        data = self._parse_json(payload_json, dict)
+        if isinstance(data, dict):
+            self.editLinkRequested.emit(
+                str(data.get("href") or "").strip(),
+                str(data.get("text") or ""),
+            )
+        else:
+            self.editLinkRequested.emit("", "")
+
+
+class _WordWebEnginePage(QWebEnginePage):
+    """QWebEnginePage blocking in-frame external navigation and opening safe links externally."""
+
+    externalLinkRequested = Signal(str)
+
+    def acceptNavigationRequest(
+        self,
+        url: QUrl,
+        nav_type: QWebEnginePage.NavigationType,
+        is_main_frame: bool,
+    ) -> bool:
+        scheme = (url.scheme() or "").lower()
+        if scheme in ("app", "about"):
+            return True
+        if scheme in ("http", "https", "mailto", "tel"):
+            self.externalLinkRequested.emit(url.toString())
+            return False
+        if not is_main_frame:
+            return False
+        return False
+
+    def createWindow(self, _win_type: QWebEnginePage.WebWindowType) -> Optional[QWebEnginePage]:
+        return None
+
 
 class _WordWebEngineView(QWebEngineView):
     """QWebEngineView subclass forwarding context menu and local file drop events to Qt."""
 
     contextMenuRequested = Signal(QPoint)
     fileUrlsDropped = Signal(list)
-    _spellcheckBatchReady = Signal(int, dict)
-
-    _SPELLCHECK_EXECUTOR = ThreadPoolExecutor(
-        max_workers=1,
-        thread_name_prefix="np_spellcheck",
-    )
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
         pos = QPoint(event.globalPos())
@@ -394,9 +440,13 @@ class WordDocumentTab(QWidget):
     trackChangesUpdated = Signal(list)
     commentClicked = Signal(str)
     dictionaryUpdated = Signal()
+    dictionaryWordAdded = Signal(str)
+    openLinkRequested = Signal(str)
+    editLinkRequested = Signal(str, str)
     contextMenuRequested = Signal(QPoint)
     fileUrlsDropped = Signal(list)
-    _spellcheckBatchReady = Signal(int, dict)
+    _spellcheckBatchReady = Signal(int, object)
+    _spellSuggestionsReady = Signal(str, list)
 
     _SPELLCHECK_EXECUTOR = ThreadPoolExecutor(
         max_workers=1,
@@ -445,6 +495,9 @@ class WordDocumentTab(QWidget):
         self._last_context_snapshot: Dict[str, Any] = {
             "selectedText": "",
             "hasSelection": False,
+            "inLink": False,
+            "linkHref": None,
+            "linkText": "",
             "inTable": False,
             "tableStyle": "modern",
             "activeChangeId": None,
@@ -579,7 +632,7 @@ class WordDocumentTab(QWidget):
         self.apply_markdown_btn.clicked.connect(self._apply_source_markdown)
 
     def _init_web_engine(self) -> None:
-        self._page = QWebEnginePage(self.profile, self.web_view)
+        self._page = _WordWebEnginePage(self.profile, self.web_view)
         settings = self._page.settings()
         settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
         settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
@@ -593,6 +646,7 @@ class WordDocumentTab(QWidget):
         self.channel.registerObject("editorBridge", self.bridge)
         self._page.setWebChannel(self.channel)
 
+        self._page.externalLinkRequested.connect(self._on_open_link_requested)
         self.bridge.ready.connect(self._on_bridge_ready)
         self.bridge.contentChanged.connect(self._on_bridge_content_changed)
         self.bridge.selectionStateChanged.connect(self._on_bridge_selection_state)
@@ -601,10 +655,14 @@ class WordDocumentTab(QWidget):
         self.bridge.trackChangesUpdated.connect(self._on_bridge_track_changes)
         self.bridge.commentClicked.connect(self.commentClicked)
         self.bridge.spellcheckRequested.connect(self._on_bridge_spellcheck_requested)
+        self.bridge.spellSuggestionsRequested.connect(self._on_bridge_spell_suggestions_requested)
         self.bridge.addDictionaryWordRequested.connect(self._on_bridge_add_dictionary_word)
         self.bridge.rulerMarginsChanged.connect(self._on_bridge_ruler_margins_changed)
         self.bridge.headerFooterChanged.connect(self._on_bridge_header_footer_changed)
+        self.bridge.openLinkRequested.connect(self._on_open_link_requested)
+        self.bridge.editLinkRequested.connect(self.editLinkRequested)
         self._spellcheckBatchReady.connect(self._on_spellcheck_batch_ready)
+        self._spellSuggestionsReady.connect(self._on_spell_suggestions_ready)
         self.web_view.loadFinished.connect(self._apply_native_zoom)
 
         self.web_view.setUrl(QUrl("app://editor/index.html"))
@@ -679,6 +737,8 @@ class WordDocumentTab(QWidget):
             for key in (
                 "selectedText",
                 "hasSelection",
+                "inLink",
+                "linkHref",
                 "inTable",
                 "tableStyle",
                 "inImage",
@@ -722,14 +782,14 @@ class WordDocumentTab(QWidget):
         self._spellcheck_gen += 1
         req_gen = self._spellcheck_gen
         if not cleaned_words:
-            self._on_spellcheck_batch_ready(req_gen, {})
+            self._on_spellcheck_batch_ready(req_gen, [])
             return
 
         def _bg_check() -> None:
             try:
-                results = get_spell_checker().check_words(cleaned_words)
+                results = get_spell_checker().check_words_fast(cleaned_words)
             except Exception:
-                results = {}
+                results = []
             try:
                 if not self._is_closed:
                     self._spellcheckBatchReady.emit(req_gen, results)
@@ -738,13 +798,43 @@ class WordDocumentTab(QWidget):
 
         self._SPELLCHECK_EXECUTOR.submit(_bg_check)
 
-    @Slot(int, dict)
-    def _on_spellcheck_batch_ready(self, req_gen: int, results: dict) -> None:
+    @Slot(int, object)
+    def _on_spellcheck_batch_ready(self, req_gen: int, results: object) -> None:
         if self._is_closed or not self._spellcheck_enabled or req_gen != self._spellcheck_gen:
             return
+        payload = results if isinstance(results, (list, dict)) else []
         self._run_js(
             "window.editorAPI && window.editorAPI.applySpellcheckResults("
-            f"{json.dumps(results if isinstance(results, dict) else {})});"
+            f"{json.dumps(payload)});"
+        )
+
+    def _on_bridge_spell_suggestions_requested(self, word: str) -> None:
+        if self._is_closed or not self._spellcheck_enabled:
+            return
+        cleaned = str(word or "").strip()
+        if not cleaned:
+            return
+
+        def _bg_suggest() -> None:
+            try:
+                sugs = get_spell_checker().suggest(cleaned, limit=6)
+            except Exception:
+                sugs = []
+            try:
+                if not self._is_closed:
+                    self._spellSuggestionsReady.emit(cleaned, list(sugs or []))
+            except RuntimeError:
+                pass
+
+        self._SPELLCHECK_EXECUTOR.submit(_bg_suggest)
+
+    @Slot(str, list)
+    def _on_spell_suggestions_ready(self, word: str, suggestions: list) -> None:
+        if self._is_closed or not self._spellcheck_enabled:
+            return
+        self._run_js(
+            "window.editorAPI && window.editorAPI.applySpellSuggestions("
+            f"{json.dumps(str(word or ''))}, {json.dumps(list(suggestions or []))});"
         )
 
     def _on_bridge_add_dictionary_word(self, word: str) -> None:
@@ -753,9 +843,24 @@ class WordDocumentTab(QWidget):
         cleaned = str(word or "").strip()
         if not cleaned:
             return
-        get_spell_checker().add_to_dictionary(cleaned)
-        self.recheck_spelling()
+        get_spell_checker().add_to_dictionary(cleaned, async_save=True)
+        self.accept_dictionary_word(cleaned)
+        self.dictionaryWordAdded.emit(cleaned)
         self.dictionaryUpdated.emit()
+
+    def _on_open_link_requested(self, href: str) -> None:
+        if self._is_closed:
+            return
+        cleaned = str(href or "").strip()
+        if not cleaned:
+            return
+        url = QUrl(cleaned)
+        if not url.scheme():
+            url = QUrl(f"https://{cleaned}")
+        if (url.scheme() or "").lower() not in ("http", "https", "mailto", "tel"):
+            return
+        self.openLinkRequested.emit(url.toString())
+        QDesktopServices.openUrl(url)
 
     def _on_bridge_ruler_margins_changed(self, left_in: float, right_in: float) -> None:
         if self._is_closed:
@@ -1386,6 +1491,14 @@ class WordDocumentTab(QWidget):
         if self.is_ready and self._spellcheck_enabled:
             self._run_js(
                 "window.editorAPI && window.editorAPI.setSpellcheckEnabled(true);"
+            )
+
+    def accept_dictionary_word(self, word: str) -> None:
+        cleaned = str(word or "").strip()
+        if cleaned and self.is_ready and self._spellcheck_enabled:
+            self._run_js(
+                "window.editorAPI && window.editorAPI.acceptDictionaryWord("
+                f"{json.dumps(cleaned)});"
             )
 
     def replace_range_text(self, from_pos: int, to_pos: int, replacement: str) -> bool:

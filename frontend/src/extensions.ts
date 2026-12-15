@@ -4,12 +4,47 @@ import Paragraph from '@tiptap/extension-paragraph';
 import Table, { TableView } from '@tiptap/extension-table';
 import TableCell from '@tiptap/extension-table-cell';
 import TableHeader from '@tiptap/extension-table-header';
-import type { Node as PMNode } from '@tiptap/pm/model';
-import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import type { Fragment as PMFragment, Node as PMNode } from '@tiptap/pm/model';
+import { NodeSelection, Plugin, PluginKey, TextSelection, Transaction } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
 import katex from 'katex';
 
 export const TABLE_STYLES = ['modern', 'word-grid', 'apa', 'striped', 'accent-header'] as const;
+
+function sliceContainsNodeTypes(fragment: PMFragment, names: Set<string>): boolean {
+  for (let i = 0; i < fragment.childCount; i += 1) {
+    const child = fragment.child(i);
+    if (names.has(child.type.name)) return true;
+    if (child.childCount > 0 && sliceContainsNodeTypes(child.content, names)) return true;
+  }
+  return false;
+}
+
+function transactionsInsertNodeTypes(transactions: readonly Transaction[], names: Set<string>): boolean {
+  for (const tr of transactions) {
+    if (!tr.docChanged) continue;
+    if (!tr.steps || tr.steps.length === 0) return true;
+    for (const step of tr.steps) {
+      const slice = (step as unknown as { slice?: { content?: PMFragment } }).slice;
+      if (!slice || !slice.content) return true;
+      if (sliceContainsNodeTypes(slice.content, names)) return true;
+    }
+  }
+  return false;
+}
+
+function docHasNodeTypes(doc: PMNode, names: Set<string>): boolean {
+  let found = false;
+  doc.descendants((node) => {
+    if (found) return false;
+    if (names.has(node.type.name)) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
 
 // ---------------------------------------------------------------------------
 // Module augmentation for custom TipTap commands
@@ -1526,17 +1561,24 @@ export const MathBlock = Node.create({
 // ---------------------------------------------------------------------------
 
 let resolvedCommentIds = new Set<string>();
+let _hasResolvedCommentDom = false;
 
 export function syncResolvedCommentDOM(): void {
+  if (resolvedCommentIds.size === 0 && !_hasResolvedCommentDom) {
+    return;
+  }
   const anchors = document.querySelectorAll<HTMLElement>('.comment-anchor[data-comment-id]');
+  let anyResolved = false;
   anchors.forEach((el) => {
     const cid = el.getAttribute('data-comment-id') || '';
     if (cid && resolvedCommentIds.has(cid)) {
       el.classList.add('resolved');
+      anyResolved = true;
     } else {
       el.classList.remove('resolved');
     }
   });
+  _hasResolvedCommentDom = anyResolved;
 }
 
 export function setResolvedComments(ids: string[]): void {
@@ -1828,7 +1870,8 @@ export const CrossRef = Node.create({
   },
 });
 
-const captionNumberingPluginKey = new PluginKey('captionNumbering');
+const captionNumberingPluginKey = new PluginKey<{ active: boolean }>('captionNumbering');
+const CAPTION_NODE_NAMES = new Set(['caption', 'crossRef']);
 
 let _captionNumberingLocked = false;
 export function setCaptionNumberingLocked(locked: boolean): void {
@@ -1840,10 +1883,23 @@ export const CaptionNumberingExtension = Extension.create({
 
   addProseMirrorPlugins() {
     return [
-      new Plugin({
+      new Plugin<{ active: boolean }>({
         key: captionNumberingPluginKey,
+        state: {
+          init(_config, instance) {
+            return { active: docHasNodeTypes(instance.doc, CAPTION_NODE_NAMES) };
+          },
+          apply(tr, prev, _oldState, newState) {
+            if (!tr.docChanged) return prev;
+            if (!prev.active && !transactionsInsertNodeTypes([tr], CAPTION_NODE_NAMES)) {
+              return prev;
+            }
+            return { active: docHasNodeTypes(newState.doc, CAPTION_NODE_NAMES) };
+          },
+        },
         appendTransaction(transactions, _oldState, newState) {
           if (_captionNumberingLocked) return null;
+          if (!captionNumberingPluginKey.getState(newState)?.active) return null;
           if (!transactions.some((tr) => tr.docChanged)) return null;
 
           const counts: Record<string, number> = {};
@@ -2590,6 +2646,8 @@ function normalizeFootnoteKind(raw: unknown): FootnoteKind {
   return String(raw || '').trim().toLowerCase() === 'endnote' ? 'endnote' : 'footnote';
 }
 
+let _lastFootnotesPanelSig = '';
+
 export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): void {
   if (typeof document === 'undefined' || !view || (view as unknown as { isDestroyed?: boolean }).isDestroyed) {
     return;
@@ -2597,7 +2655,19 @@ export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): v
   const pageSheet = document.getElementById('page-sheet');
   if (!pageSheet) return;
 
+  const pluginState = footnoteNumberingPluginKey.getState(view.state);
   let panel = document.getElementById('footnotes-panel') as HTMLElement | null;
+  if (pluginState && !pluginState.active) {
+    _lastFootnotesPanelSig = 'empty';
+    if (panel) {
+      if (!panel.hidden || panel.childElementCount > 0) {
+        panel.hidden = true;
+        panel.innerHTML = '';
+      }
+    }
+    return;
+  }
+
   if (!panel) {
     panel = document.createElement('section');
     panel.id = 'footnotes-panel';
@@ -2640,10 +2710,23 @@ export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): v
   });
 
   if (footnotes.length === 0 && endnotes.length === 0) {
-    panel.hidden = true;
-    panel.innerHTML = '';
+    _lastFootnotesPanelSig = 'empty';
+    if (!panel.hidden || panel.childElementCount > 0) {
+      panel.hidden = true;
+      panel.innerHTML = '';
+    }
     return;
   }
+
+  const sig =
+    `${editFootnoteId || ''}|` +
+    footnotes.map((n) => `${n.id}:f:${n.number}:${n.pos}:${n.text}`).join(';') +
+    '|' +
+    endnotes.map((n) => `${n.id}:e:${n.number}:${n.pos}:${n.text}`).join(';');
+  if (sig === _lastFootnotesPanelSig && !panel.hidden && panel.childElementCount > 0) {
+    return;
+  }
+  _lastFootnotesPanelSig = sig;
 
   panel.hidden = false;
   panel.innerHTML = '';
@@ -2992,17 +3075,31 @@ export const Footnote = Node.create({
   },
 });
 
-const footnoteNumberingPluginKey = new PluginKey('footnoteNumbering');
+const footnoteNumberingPluginKey = new PluginKey<{ active: boolean }>('footnoteNumbering');
+const FOOTNOTE_NODE_NAMES = new Set(['footnote']);
 
 export const FootnoteNumberingExtension = Extension.create({
   name: 'footnoteNumbering',
 
   addProseMirrorPlugins() {
     return [
-      new Plugin({
+      new Plugin<{ active: boolean }>({
         key: footnoteNumberingPluginKey,
+        state: {
+          init(_config, instance) {
+            return { active: docHasNodeTypes(instance.doc, FOOTNOTE_NODE_NAMES) };
+          },
+          apply(tr, prev, _oldState, newState) {
+            if (!tr.docChanged) return prev;
+            if (!prev.active && !transactionsInsertNodeTypes([tr], FOOTNOTE_NODE_NAMES)) {
+              return prev;
+            }
+            return { active: docHasNodeTypes(newState.doc, FOOTNOTE_NODE_NAMES) };
+          },
+        },
         appendTransaction(transactions, _oldState, newState) {
           if (_captionNumberingLocked) return null;
+          if (!footnoteNumberingPluginKey.getState(newState)?.active) return null;
           if (!transactions.some((tr) => tr.docChanged)) return null;
 
           let fnCount = 0;
@@ -3333,17 +3430,31 @@ export const TocBlock = Node.create({
   },
 });
 
-const tocSyncPluginKey = new PluginKey('tocSync');
+const tocSyncPluginKey = new PluginKey<{ active: boolean }>('tocSync');
+const TOC_NODE_NAMES = new Set(['tocBlock']);
 
 export const TocSyncExtension = Extension.create({
   name: 'tocSync',
 
   addProseMirrorPlugins() {
     return [
-      new Plugin({
+      new Plugin<{ active: boolean }>({
         key: tocSyncPluginKey,
+        state: {
+          init(_config, instance) {
+            return { active: docHasNodeTypes(instance.doc, TOC_NODE_NAMES) };
+          },
+          apply(tr, prev, _oldState, newState) {
+            if (!tr.docChanged) return prev;
+            if (!prev.active && !transactionsInsertNodeTypes([tr], TOC_NODE_NAMES)) {
+              return prev;
+            }
+            return { active: docHasNodeTypes(newState.doc, TOC_NODE_NAMES) };
+          },
+        },
         appendTransaction(transactions, _oldState, newState) {
           if (_captionNumberingLocked) return null;
+          if (!tocSyncPluginKey.getState(newState)?.active) return null;
           if (!transactions.some((tr) => tr.docChanged)) return null;
 
           const updates: Array<{ pos: number; attrs: Record<string, unknown> }> = [];

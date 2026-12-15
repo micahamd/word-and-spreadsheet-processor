@@ -9,20 +9,23 @@ import { Decoration, DecorationSet, EditorView } from '@tiptap/pm/view';
 
 export interface SpellcheckOptions {
   onRequestSpellcheck?: (words: string[]) => void;
+  onRequestSuggestions?: (word: string) => void;
   onAddDictionaryWord?: (word: string) => void;
   onReplaceWord?: (from: number, to: number, replacement: string) => boolean;
 }
 
 export interface SpellcheckHit {
   word: string;
-  suggestions: string[];
+  suggestions: string[] | null;
   from: number;
   to: number;
 }
 
+type MisspelledEntry = string[] | null;
+
 interface SpellcheckPluginState {
   enabled: boolean;
-  misspelledMap: Record<string, string[]>;
+  misspelledMap: Record<string, MisspelledEntry>;
   ignoredWords: Set<string>;
   decorations: DecorationSet;
 }
@@ -39,11 +42,18 @@ export const spellcheckPluginKey = new PluginKey<SpellcheckPluginState>('spellch
 let activeOptions: SpellcheckOptions = {};
 let debounceTimer: number | null = null;
 let popoverEl: HTMLDivElement | null = null;
+let popoverSuggestionsEl: HTMLDivElement | null = null;
+let activePopoverWord = '';
+let activePopoverRange: { view: EditorView; from: number; to: number } | null = null;
 let popoverOutsideBound = false;
-const knownWordsCache = new Map<string, string[] | null>();
+// false = valid word; null = misspelled pending suggestions; string[] = loaded suggestions
+const knownWordsCache = new Map<string, false | string[] | null>();
 let lastSentDeltaBatch = new Set<string>();
 
-function lookupMisspelled(map: Record<string, string[]>, word: string): string[] | undefined {
+function lookupMisspelled(
+  map: Record<string, MisspelledEntry>,
+  word: string
+): MisspelledEntry | undefined {
   if (Object.prototype.hasOwnProperty.call(map, word)) {
     return map[word];
   }
@@ -92,10 +102,11 @@ function extractDocumentWords(doc: PMNode): Array<{ word: string; from: number; 
 function buildDecorations(
   doc: PMNode,
   enabled: boolean,
-  misspelledMap: Record<string, string[]>,
+  misspelledMap: Record<string, MisspelledEntry>,
   ignoredWords: Set<string>
 ): DecorationSet {
   if (!enabled) return DecorationSet.empty;
+  if (Object.keys(misspelledMap).length === 0) return DecorationSet.empty;
 
   const occurrences = extractDocumentWords(doc);
   const decos: Decoration[] = [];
@@ -200,31 +211,34 @@ function ensurePopoverEl(): HTMLDivElement {
   return el;
 }
 
+export function isSpellcheckPopoverOpen(): boolean {
+  return Boolean(popoverEl && !popoverEl.classList.contains('hidden'));
+}
+
 export function closeSpellcheckPopover(): void {
+  activePopoverWord = '';
+  activePopoverRange = null;
+  popoverSuggestionsEl = null;
   if (!popoverEl) return;
   popoverEl.classList.add('hidden');
   popoverEl.innerHTML = '';
 }
 
-export function openSpellcheckAtWord(
+function renderPopoverSuggestions(
+  list: HTMLDivElement,
   view: EditorView,
-  word: string,
   from: number,
   to: number,
-  suggestions: string[],
-  anchorRect?: DOMRect
+  suggestions: string[] | null
 ): void {
-  const el = ensurePopoverEl();
-  el.innerHTML = '';
-
-  const header = document.createElement('div');
-  header.className = 'spellcheck-popover-header';
-  header.textContent = `Spelling: "${word}"`;
-  el.appendChild(header);
-
-  const list = document.createElement('div');
-  list.className = 'spellcheck-suggestions';
-
+  list.innerHTML = '';
+  if (suggestions === null) {
+    const loading = document.createElement('div');
+    loading.className = 'spellcheck-no-suggestions';
+    loading.textContent = 'Loading suggestions...';
+    list.appendChild(loading);
+    return;
+  }
   if (suggestions.length > 0) {
     for (const sug of suggestions) {
       const btn = document.createElement('button');
@@ -251,6 +265,44 @@ export function openSpellcheckAtWord(
     empty.textContent = 'No suggestions';
     list.appendChild(empty);
   }
+}
+
+export function openSpellcheckAtWord(
+  view: EditorView,
+  word: string,
+  from: number,
+  to: number,
+  suggestions: string[] | null,
+  anchorRect?: DOMRect
+): void {
+  const el = ensurePopoverEl();
+  el.innerHTML = '';
+  activePopoverWord = word;
+  activePopoverRange = { view, from, to };
+
+  const header = document.createElement('div');
+  header.className = 'spellcheck-popover-header';
+  header.textContent = `Spelling: "${word}"`;
+  el.appendChild(header);
+
+  const list = document.createElement('div');
+  list.className = 'spellcheck-suggestions';
+  popoverSuggestionsEl = list;
+
+  const prev = spellcheckPluginKey.getState(view.state);
+  const resolvedSugs =
+    suggestions !== null
+      ? suggestions
+      : lookupMisspelled(prev?.misspelledMap || {}, word) ??
+        (() => {
+          const cached = knownWordsCache.get(word);
+          return Array.isArray(cached) ? cached : null;
+        })();
+
+  renderPopoverSuggestions(list, view, from, to, resolvedSugs);
+  if (resolvedSugs === null) {
+    activeOptions.onRequestSuggestions?.(word);
+  }
   el.appendChild(list);
 
   const divider = document.createElement('div');
@@ -267,8 +319,8 @@ export function openSpellcheckAtWord(
   addBtn.addEventListener('click', (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
+    acceptDictionaryWord(view, word);
     activeOptions.onAddDictionaryWord?.(word);
-    ignoreSpellcheckWord(view, word);
     closeSpellcheckPopover();
   });
 
@@ -348,21 +400,34 @@ export function setSpellcheckEnabled(view: EditorView, enabled: boolean): boolea
 
 export function applySpellcheckResults(
   view: EditorView,
-  misspelledDict: Record<string, string[]>
+  misspelledResults: Record<string, string[]> | string[]
 ): void {
   const prev = spellcheckPluginKey.getState(view.state);
   if (!prev) return;
 
-  const incoming: Record<string, string[]> = {};
-  if (misspelledDict && typeof misspelledDict === 'object') {
-    for (const [k, v] of Object.entries(misspelledDict)) {
+  const incoming: Record<string, MisspelledEntry> = {};
+  if (Array.isArray(misspelledResults)) {
+    for (const item of misspelledResults) {
+      const k = String(item || '');
       if (k) {
-        incoming[k] = Array.isArray(v) ? v.map((s) => String(s)) : [];
+        const cached = knownWordsCache.get(k);
+        const existing = prev.misspelledMap[k];
+        incoming[k] = Array.isArray(cached)
+          ? cached
+          : Array.isArray(existing)
+            ? existing
+            : null;
+      }
+    }
+  } else if (misspelledResults && typeof misspelledResults === 'object') {
+    for (const [k, v] of Object.entries(misspelledResults)) {
+      if (k) {
+        incoming[k] = Array.isArray(v) ? v.map((s) => String(s)) : null;
       }
     }
   }
 
-  let nextMap: Record<string, string[]>;
+  let nextMap: Record<string, MisspelledEntry>;
   if (lastSentDeltaBatch.size > 0) {
     nextMap = { ...prev.misspelledMap };
     for (const sentWord of lastSentDeltaBatch) {
@@ -370,7 +435,7 @@ export function applySpellcheckResults(
         knownWordsCache.set(sentWord, incoming[sentWord]);
         nextMap[sentWord] = incoming[sentWord];
       } else {
-        knownWordsCache.set(sentWord, null);
+        knownWordsCache.set(sentWord, false);
         delete nextMap[sentWord];
       }
     }
@@ -398,6 +463,103 @@ export function applySpellcheckResults(
   view.dispatch(tr);
 }
 
+export function applySpellSuggestions(
+  view: EditorView,
+  word: string,
+  suggestions: string[]
+): void {
+  const clean = String(word || '').trim();
+  if (!clean) return;
+  const sugs = Array.isArray(suggestions) ? suggestions.map((s) => String(s)) : [];
+  knownWordsCache.set(clean, sugs);
+
+  const prev = spellcheckPluginKey.getState(view.state);
+  if (prev) {
+    const nextMap = { ...prev.misspelledMap };
+    const lower = clean.toLowerCase();
+    for (const key of Object.keys(nextMap)) {
+      if (key === clean || key.toLowerCase() === lower) {
+        nextMap[key] = sugs;
+      }
+    }
+    const tr = view.state.tr
+      .setMeta(spellcheckPluginKey, {
+        ...prev,
+        misspelledMap: nextMap,
+      })
+      .setMeta('addToHistory', false);
+    view.dispatch(tr);
+  }
+
+  if (
+    isSpellcheckPopoverOpen() &&
+    popoverSuggestionsEl &&
+    activePopoverRange &&
+    activePopoverWord.toLowerCase() === clean.toLowerCase()
+  ) {
+    renderPopoverSuggestions(
+      popoverSuggestionsEl,
+      activePopoverRange.view,
+      activePopoverRange.from,
+      activePopoverRange.to,
+      sugs
+    );
+  }
+}
+
+function removeWordDecorations(
+  prev: SpellcheckPluginState,
+  clean: string,
+  lower: string
+): DecorationSet {
+  const toRemove = prev.decorations.find(undefined, undefined, (spec: Record<string, unknown>) => {
+    const w = String(spec?.word || '');
+    return w === clean || w.toLowerCase() === lower;
+  });
+  return toRemove.length > 0 ? prev.decorations.remove(toRemove) : prev.decorations;
+}
+
+export function acceptDictionaryWord(view: EditorView, word: string): void {
+  const clean = String(word || '').trim();
+  if (!clean) return;
+  const lower = clean.toLowerCase();
+
+  knownWordsCache.set(clean, false);
+  knownWordsCache.set(lower, false);
+  for (const cachedKey of Array.from(knownWordsCache.keys())) {
+    if (cachedKey.toLowerCase() === lower) {
+      knownWordsCache.set(cachedKey, false);
+    }
+  }
+  lastSentDeltaBatch.delete(clean);
+  lastSentDeltaBatch.delete(lower);
+
+  const prev = spellcheckPluginKey.getState(view.state);
+  if (!prev) return;
+
+  const nextMap = { ...prev.misspelledMap };
+  for (const key of Object.keys(nextMap)) {
+    if (key === clean || key.toLowerCase() === lower) {
+      delete nextMap[key];
+    }
+  }
+
+  const nextIgnored = new Set(prev.ignoredWords);
+  nextIgnored.add(clean);
+  nextIgnored.add(lower);
+
+  const decorations = removeWordDecorations(prev, clean, lower);
+  const tr = view.state.tr
+    .setMeta(spellcheckPluginKey, {
+      ...prev,
+      misspelledMap: nextMap,
+      ignoredWords: nextIgnored,
+      decorations,
+    })
+    .setMeta('addToHistory', false);
+  view.dispatch(tr);
+}
+
 export function getSpellcheckAtPos(state: EditorState, pos: number): SpellcheckHit | null {
   const pluginState = spellcheckPluginKey.getState(state);
   if (!pluginState || !pluginState.enabled) return null;
@@ -406,10 +568,15 @@ export function getSpellcheckAtPos(state: EditorState, pos: number): SpellcheckH
   if (!found || found.length === 0) return null;
 
   const dec = found[0];
-  const spec = (dec as unknown as { spec?: { word?: string; suggestions?: string[] } }).spec;
+  const spec = (dec as unknown as { spec?: { word?: string; suggestions?: string[] | null } }).spec;
   const word = spec?.word || state.doc.textBetween(dec.from, dec.to, '', '');
+  const mapVal = lookupMisspelled(pluginState.misspelledMap, word);
   const suggestions =
-    spec?.suggestions || lookupMisspelled(pluginState.misspelledMap, word) || [];
+    Array.isArray(mapVal)
+      ? mapVal
+      : Array.isArray(spec?.suggestions)
+        ? spec.suggestions
+        : null;
 
   return {
     word,
@@ -422,14 +589,15 @@ export function getSpellcheckAtPos(state: EditorState, pos: number): SpellcheckH
 export function ignoreSpellcheckWord(view: EditorView, word: string): void {
   const clean = String(word || '').trim();
   if (!clean) return;
+  const lower = clean.toLowerCase();
   const prev = spellcheckPluginKey.getState(view.state);
   if (!prev) return;
 
   const nextIgnored = new Set(prev.ignoredWords);
   nextIgnored.add(clean);
-  nextIgnored.add(clean.toLowerCase());
+  nextIgnored.add(lower);
 
-  const decorations = buildDecorations(view.state.doc, prev.enabled, prev.misspelledMap, nextIgnored);
+  const decorations = removeWordDecorations(prev, clean, lower);
   const tr = view.state.tr
     .setMeta(spellcheckPluginKey, {
       ...prev,
@@ -544,7 +712,8 @@ export const SpellcheckExtension = Extension.create<SpellcheckOptions>({
               const fallbackFrom = Number(span.getAttribute('data-spell-from') || '0');
               const fallbackTo = Number(span.getAttribute('data-spell-to') || '0');
               if (fallbackWord && fallbackTo > fallbackFrom) {
-                const suggestions = lookupMisspelled(pluginState.misspelledMap, fallbackWord) || [];
+                const rawMapVal = lookupMisspelled(pluginState.misspelledMap, fallbackWord);
+                const suggestions = Array.isArray(rawMapVal) ? rawMapVal : null;
                 openSpellcheckAtWord(
                   view,
                   fallbackWord,

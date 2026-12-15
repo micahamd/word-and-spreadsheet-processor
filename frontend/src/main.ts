@@ -12,6 +12,7 @@ import TaskList from '@tiptap/extension-task-list';
 import TextAlign from '@tiptap/extension-text-align';
 import TextStyle from '@tiptap/extension-text-style';
 import Underline from '@tiptap/extension-underline';
+import { undoDepth, redoDepth } from '@tiptap/pm/history';
 import { NodeSelection, TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 
@@ -20,10 +21,13 @@ import {
   notifyAddDictionaryWord,
   notifyCommentClicked,
   notifyContentChanged,
+  notifyEditLinkRequested,
   notifyHeaderFooterChanged,
+  notifyOpenLink,
   notifyOutline,
   notifyRulerMarginsChanged,
   notifySelectionState,
+  notifySpellSuggestionsRequest,
   notifySpellcheckRequest,
   notifyStats,
   notifyTrackChanges,
@@ -67,9 +71,12 @@ import {
 import { initRuler, setRulerVisible as setRulerDisplay, syncRuler } from './ruler';
 import {
   SpellcheckExtension,
+  acceptDictionaryWord as acceptDictionaryWordInView,
+  applySpellSuggestions as applySpellSuggestionsToView,
   applySpellcheckResults as applySpellcheckResultsToView,
   closeSpellcheckPopover,
   getSpellcheckAtPos,
+  isSpellcheckPopoverOpen,
   resetSpellcheckDocumentState,
   setSpellcheckEnabled as setSpellcheckViewEnabled,
 } from './spellcheck';
@@ -135,6 +142,7 @@ let isDirty = false;
 let suppressDirty = false;
 let lastCanUndo = false;
 let lastCanRedo = false;
+let lastSelectionStateJson = '';
 let derivedScanTimer: number | null = null;
 let scrollRafPending = false;
 
@@ -171,6 +179,16 @@ let shapeLabelEditorOpen = false;
 
 let activeReviewChangeId: string | null = null;
 let activeReviewCommentId: string | null = null;
+
+const linkBarEl = document.getElementById('floating-link-bar') as HTMLDivElement | null;
+const linkBarUrlEl = document.getElementById('link-bar-url') as HTMLSpanElement | null;
+const linkOpenBtn = document.getElementById('link-btn-open') as HTMLButtonElement | null;
+const linkEditBtn = document.getElementById('link-btn-edit') as HTMLButtonElement | null;
+const linkCopyBtn = document.getElementById('link-btn-copy') as HTMLButtonElement | null;
+const linkRemoveBtn = document.getElementById('link-btn-remove') as HTMLButtonElement | null;
+let activeLinkAnchorEl: HTMLElement | null = null;
+let activeLinkHref = '';
+let activeLinkText = '';
 
 // ---------------------------------------------------------------------------
 // Document Sanitization (aligns Python AST output with TipTap leaf atoms)
@@ -355,6 +373,9 @@ const editor = new Editor({
       onRequestSpellcheck: (words) => {
         notifySpellcheckRequest(JSON.stringify(words));
       },
+      onRequestSuggestions: (word) => {
+        notifySpellSuggestionsRequest(word);
+      },
       onAddDictionaryWord: (word) => {
         notifyAddDictionaryWord(word);
       },
@@ -394,6 +415,7 @@ const editor = new Editor({
       updateFloatingReviewBar();
       updateFloatingImageBar();
       updateFloatingShapeBar();
+      updateFloatingLinkBar();
       syncRulerFromEditor();
     });
   },
@@ -845,8 +867,8 @@ function extractStats(): {
 
 function emitSelectionState(): void {
   const { from, to } = editor.state.selection;
-  const selectedText = from === to ? '' : editor.state.doc.textBetween(from, Math.min(to, from + 8000), '\n', ' ').slice(0, 8000);
   const marksInfo = inspectMarksAtCursor();
+  const linkInfo = getActiveLinkInfo();
 
   const tsAttrs = editor.getAttributes('textStyle') || {};
   const paraAttrs = editor.isActive('heading')
@@ -872,7 +894,7 @@ function emitSelectionState(): void {
   const pageCount = Math.max(1, getPageCount());
   const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
 
-  notifySelectionState({
+  const statePayload: Record<string, unknown> = {
     bold: editor.isActive('bold'),
     italic: editor.isActive('italic'),
     underline: editor.isActive('underline'),
@@ -880,7 +902,9 @@ function emitSelectionState(): void {
     code: editor.isActive('code'),
     superscript: editor.isActive('superscript'),
     subscript: editor.isActive('subscript'),
-    link: editor.isActive('link'),
+    link: Boolean(linkInfo),
+    inLink: Boolean(linkInfo),
+    linkHref: linkInfo ? linkInfo.href : null,
     bulletList: editor.isActive('bulletList'),
     orderedList: editor.isActive('orderedList'),
     taskList: editor.isActive('taskList'),
@@ -905,13 +929,18 @@ function emitSelectionState(): void {
     canUndo: lastCanUndo,
     canRedo: lastCanRedo,
     hasSelection: from !== to,
-    selectedText,
     activeChangeId: marksInfo.changeId,
     activeCommentId: marksInfo.commentId,
     viewMode: getViewMode(),
     currentPage,
     pageCount,
-  });
+  };
+  const serialized = JSON.stringify(statePayload);
+  if (serialized === lastSelectionStateJson) {
+    return;
+  }
+  lastSelectionStateJson = serialized;
+  notifySelectionState(statePayload);
 }
 
 function flushHeavyDocumentScans(): void {
@@ -929,13 +958,14 @@ function emitDocumentDerivedUpdates(immediate = true): void {
     window.cancelAnimationFrame(selectionFrame);
     selectionFrame = 0;
   }
-  lastCanUndo = editor.can().undo();
-  lastCanRedo = editor.can().redo();
+  lastCanUndo = undoDepth(editor.state) > 0;
+  lastCanRedo = redoDepth(editor.state) > 0;
   updatePageCountEstimate();
   emitSelectionState();
   updateFloatingReviewBar();
   updateFloatingImageBar();
   updateFloatingShapeBar();
+  updateFloatingLinkBar();
 
   if (immediate) {
     flushHeavyDocumentScans();
@@ -1513,10 +1543,19 @@ const scheduleFloatingBarsReposition = () => {
     scrollRafPending = false;
     if (getSelectedImageInfo()) updateFloatingImageBar();
     if (getSelectedShapeInfo()) updateFloatingShapeBar();
+    if (reviewBarEl && !reviewBarEl.classList.contains('hidden')) updateFloatingReviewBar();
+    if (linkBarEl && !linkBarEl.classList.contains('hidden')) updateFloatingLinkBar();
   });
 };
 
-document.getElementById('desk')?.addEventListener('scroll', scheduleFloatingBarsReposition, { passive: true });
+document.getElementById('desk')?.addEventListener(
+  'scroll',
+  () => {
+    if (isSpellcheckPopoverOpen()) closeSpellcheckPopover();
+    scheduleFloatingBarsReposition();
+  },
+  { passive: true }
+);
 window.addEventListener('resize', scheduleFloatingBarsReposition);
 
 const editorRootEl = document.getElementById('editor');
@@ -1680,6 +1719,176 @@ reviewCommentBtn?.addEventListener('click', (ev) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Hyperlink Helpers & Floating Link Popover
+// ---------------------------------------------------------------------------
+
+function normalizeLinkHref(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('#')) return trimmed;
+  if (/^(javascript|vbscript|data|file):/i.test(trimmed)) return '';
+  if (/^(https?|mailto|tel|ftp):/i.test(trimmed)) return trimmed;
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return `mailto:${trimmed}`;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+function slugifyHeading(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/[^\w\s-]/g, '')
+    .replace(/[\s_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function getActiveLinkInfo(): { href: string; text: string; from: number; to: number } | null {
+  const { state } = editor;
+  const linkType = state.schema.marks.link;
+  if (!linkType) return null;
+
+  const { $from } = state.selection;
+  let linkMark =
+    $from.marks().find((m) => m.type === linkType) ||
+    $from.nodeBefore?.marks.find((m) => m.type === linkType) ||
+    $from.nodeAfter?.marks.find((m) => m.type === linkType) ||
+    null;
+
+  if (!linkMark) {
+    const attrs = editor.getAttributes('link');
+    if (!attrs?.href) return null;
+    linkMark = linkType.create({ href: String(attrs.href) });
+  }
+
+  const targetHref = String(linkMark.attrs?.href || '').trim();
+  if (!targetHref) return null;
+
+  const parent = $from.parent;
+  const parentStart = $from.start();
+  let curOffset = 0;
+  let curIdx = -1;
+  const spans: Array<{ from: number; to: number; text: string; href: string }> = [];
+
+  for (let i = 0; i < parent.childCount; i += 1) {
+    const child = parent.child(i);
+    const childFrom = parentStart + curOffset;
+    const childTo = childFrom + child.nodeSize;
+    const lm = child.isText ? child.marks.find((m) => m.type === linkType) : undefined;
+    const href = lm ? String(lm.attrs?.href || '') : '';
+    spans.push({ from: childFrom, to: childTo, text: child.text || '', href });
+    if ($from.pos >= childFrom && $from.pos <= childTo && href === targetHref) {
+      curIdx = i;
+    }
+    curOffset += child.nodeSize;
+  }
+
+  if (curIdx === -1) {
+    const fallbackText =
+      state.selection.from < state.selection.to
+        ? state.doc.textBetween(state.selection.from, state.selection.to, ' ', ' ')
+        : '';
+    return {
+      href: targetHref,
+      text: fallbackText,
+      from: state.selection.from,
+      to: state.selection.to,
+    };
+  }
+
+  let startIdx = curIdx;
+  while (startIdx > 0 && spans[startIdx - 1].href === targetHref) startIdx -= 1;
+  let endIdx = curIdx;
+  while (endIdx < spans.length - 1 && spans[endIdx + 1].href === targetHref) endIdx += 1;
+
+  let text = '';
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    text += spans[i].text;
+  }
+  return {
+    href: targetHref,
+    text,
+    from: spans[startIdx].from,
+    to: spans[endIdx].to,
+  };
+}
+
+function hideFloatingLinkBar(): void {
+  activeLinkAnchorEl = null;
+  activeLinkHref = '';
+  activeLinkText = '';
+  linkBarEl?.classList.add('hidden');
+}
+
+function openHref(rawHref: string): boolean {
+  const href = String(rawHref || '').trim();
+  if (!href) return false;
+  if (href.startsWith('#')) {
+    const targetId = href.slice(1).trim();
+    if (!targetId) return false;
+    const lowerTarget = targetId.toLowerCase();
+    const byId = document.getElementById(targetId);
+    if (byId) {
+      byId.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return true;
+    }
+    const outline = extractOutline();
+    for (const item of outline) {
+      if (slugifyHeading(item.text) === lowerTarget || item.text.toLowerCase() === lowerTarget) {
+        editorAPI.scrollToHeading(item.index);
+        return true;
+      }
+    }
+    const capEl = document.querySelector<HTMLElement>(`.doc-caption[data-caption-id="${CSS.escape(targetId)}"]`);
+    if (capEl) {
+      capEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return true;
+    }
+    return false;
+  }
+  if (/^(javascript|vbscript|data|file):/i.test(href)) {
+    return false;
+  }
+  notifyOpenLink(normalizeLinkHref(href) || href);
+  return true;
+}
+
+function showFloatingLinkBar(anchorEl: HTMLElement | null, href: string, text: string): void {
+  if (!linkBarEl || !anchorEl || !href) {
+    hideFloatingLinkBar();
+    return;
+  }
+  activeLinkAnchorEl = anchorEl;
+  activeLinkHref = href;
+  activeLinkText = text;
+  if (linkBarUrlEl) {
+    linkBarUrlEl.textContent = href;
+    linkBarUrlEl.title = `${href}\nCtrl+Click to open`;
+  }
+  linkBarEl.classList.remove('hidden');
+  positionFloatingBarNear(linkBarEl, anchorEl);
+}
+
+function updateFloatingLinkBar(): void {
+  if (!linkBarEl) return;
+  const info = getActiveLinkInfo();
+  if (!info) {
+    hideFloatingLinkBar();
+    return;
+  }
+  if (!linkBarEl.classList.contains('hidden') && activeLinkAnchorEl && document.body.contains(activeLinkAnchorEl)) {
+    activeLinkHref = info.href;
+    activeLinkText = info.text;
+    if (linkBarUrlEl && linkBarUrlEl.textContent !== info.href) {
+      linkBarUrlEl.textContent = info.href;
+      linkBarUrlEl.title = `${info.href}\nCtrl+Click to open`;
+    }
+    positionFloatingBarNear(linkBarEl, activeLinkAnchorEl);
+  } else if (!activeLinkAnchorEl || !document.body.contains(activeLinkAnchorEl)) {
+    hideFloatingLinkBar();
+  }
+}
+
 document.getElementById('editor')?.addEventListener('click', (ev) => {
   const target = ev.target as HTMLElement | null;
   const anchor = target?.closest?.('.comment-anchor[data-comment-id]') as HTMLElement | null;
@@ -1687,16 +1896,62 @@ document.getElementById('editor')?.addEventListener('click', (ev) => {
     const cid = anchor.getAttribute('data-comment-id') || '';
     if (cid) notifyCommentClicked(cid);
   }
+  const linkEl = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+  if (linkEl) {
+    ev.preventDefault();
+    const rawHref = linkEl.getAttribute('href') || '';
+    if (ev.ctrlKey || ev.metaKey) {
+      hideFloatingLinkBar();
+      openHref(rawHref);
+    } else if (rawHref) {
+      showFloatingLinkBar(linkEl, rawHref, linkEl.textContent || '');
+    }
+  } else if (linkBarEl && !linkBarEl.classList.contains('hidden')) {
+    hideFloatingLinkBar();
+  }
 });
 
-document.getElementById('desk')?.addEventListener(
-  'scroll',
-  () => {
-    closeSpellcheckPopover();
-    updateFloatingReviewBar();
-  },
-  { passive: true }
-);
+linkOpenBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const targetHref = activeLinkHref || getActiveLinkInfo()?.href || '';
+  if (targetHref) {
+    openHref(targetHref);
+  }
+});
+
+linkEditBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const info = getActiveLinkInfo();
+  const href = info?.href || activeLinkHref || '';
+  const text = info?.text || activeLinkText || '';
+  hideFloatingLinkBar();
+  notifyEditLinkRequested(href, text);
+});
+
+linkCopyBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const targetHref = activeLinkHref || getActiveLinkInfo()?.href || '';
+  if (targetHref && navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(targetHref).catch(() => {});
+  }
+});
+
+linkRemoveBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  hideFloatingLinkBar();
+  execCommand('unsetLink');
+});
+
+document.addEventListener('mousedown', (ev) => {
+  if (!linkBarEl || linkBarEl.classList.contains('hidden')) return;
+  const t = ev.target as HTMLElement | null;
+  if (t && (linkBarEl.contains(t) || t.closest?.('#editor a[href]'))) return;
+  hideFloatingLinkBar();
+});
 
 // ---------------------------------------------------------------------------
 // Find & Replace Helpers
@@ -1826,10 +2081,23 @@ function findNext(
   wholeWord = false,
   useRegex = false
 ): { found: boolean; index: number; total: number } {
-  const matches = findMatches(query, caseSensitive, wholeWord, useRegex);
+  const regex = buildFindRegExp(query, caseSensitive, wholeWord, useRegex, true);
+  if (!regex) return { found: false, index: -1, total: 0 };
+  const { fullText, chunks } = buildSearchIndex();
+  const matches: Array<{ from: number; to: number; startOffset: number }> = [];
+
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(fullText)) !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex += 1;
+      continue;
+    }
+    const from = linearOffsetToDocPos(chunks, match.index, false);
+    const to = linearOffsetToDocPos(chunks, match.index + match[0].length, true);
+    matches.push({ from, to, startOffset: match.index });
+  }
   if (matches.length === 0) return { found: false, index: -1, total: 0 };
 
-  const { fullText, chunks } = buildSearchIndex();
   const curFromOffset = docPosToLinearOffset(chunks, editor.state.selection.from, fullText.length);
   const curToOffset = docPosToLinearOffset(chunks, editor.state.selection.to, fullText.length);
 
@@ -2081,12 +2349,85 @@ function execCommand(cmd: string, args?: any): boolean {
     case 'setHorizontalRule':
       return c.setHorizontalRule().run();
     case 'setLink': {
-      const href = String(extractArg(args, 'href') || '').trim();
-      if (!href) return c.unsetLink().run();
+      const rawHref = typeof args === 'string' ? args : String(extractArg(args, 'href') || '');
+      const href = normalizeLinkHref(rawHref);
+      if (!href) return c.extendMarkRange('link').unsetLink().run();
+
+      const hasCustomText =
+        typeof args === 'object' && args !== null && typeof args.text === 'string';
+      const customText = hasCustomText ? String(args.text).trim() : '';
+      const { from, to } = editor.state.selection;
+      const existingLink = getActiveLinkInfo();
+
+      if (from === to && !existingLink) {
+        const displayText = customText || rawHref.trim() || href;
+        const linkMarkType = editor.state.schema.marks.link;
+        if (!linkMarkType) return false;
+        const baseMarks = (editor.state.storedMarks ?? editor.state.selection.$from.marks()).filter(
+          (m) => m.type !== linkMarkType
+        );
+        const node = editor.state.schema.text(displayText, [
+          ...baseMarks,
+          linkMarkType.create({ href }),
+        ]);
+        const tr = editor.state.tr.insert(from, node);
+        const endPos = from + displayText.length;
+        tr.setSelection(TextSelection.create(tr.doc, endPos));
+        tr.setStoredMarks(baseMarks);
+        editor.view.dispatch(tr);
+        editor.view.focus();
+        emitDocumentDerivedUpdates();
+        return true;
+      }
+
+      if (existingLink && customText && customText !== existingLink.text && from === to) {
+        const linkMarkType = editor.state.schema.marks.link;
+        if (!linkMarkType) return false;
+        const baseMarks = editor.state.doc
+          .resolve(existingLink.from)
+          .marks()
+          .filter((m) => m.type !== linkMarkType);
+        const node = editor.state.schema.text(customText, [
+          ...baseMarks,
+          linkMarkType.create({ href }),
+        ]);
+        const tr = editor.state.tr.replaceWith(existingLink.from, existingLink.to, node);
+        tr.setSelection(TextSelection.create(tr.doc, existingLink.from + customText.length));
+        tr.setStoredMarks(baseMarks);
+        editor.view.dispatch(tr);
+        editor.view.focus();
+        emitDocumentDerivedUpdates();
+        return true;
+      }
+
+      if (from < to && customText) {
+        const currentSelected = editor.state.doc.textBetween(from, to, ' ', ' ');
+        if (customText !== currentSelected) {
+          const linkMarkType = editor.state.schema.marks.link;
+          if (!linkMarkType) return false;
+          const baseMarks = editor.state.doc
+            .resolve(from)
+            .marks()
+            .filter((m) => m.type !== linkMarkType);
+          const node = editor.state.schema.text(customText, [
+            ...baseMarks,
+            linkMarkType.create({ href }),
+          ]);
+          const tr = editor.state.tr.replaceWith(from, to, node);
+          tr.setSelection(TextSelection.create(tr.doc, from + customText.length));
+          tr.setStoredMarks(baseMarks);
+          editor.view.dispatch(tr);
+          editor.view.focus();
+          emitDocumentDerivedUpdates();
+          return true;
+        }
+      }
+
       return c.extendMarkRange('link').setLink({ href }).run();
     }
     case 'unsetLink':
-      return c.unsetLink().run();
+      hideFloatingLinkBar();
+      return c.extendMarkRange('link').unsetLink().run();
     case 'clearFormatting': {
       let chain = c;
       for (const markName of [
@@ -2213,6 +2554,7 @@ const editorAPI = {
       .filter(Boolean);
 
     suppressDirty = true;
+    lastSelectionStateJson = '';
     try {
       applyPageSetupToDOM(data.page_setup || DEFAULT_PAGE_SETUP);
       setResolvedComments(resolvedIds);
@@ -2378,6 +2720,9 @@ const editorAPI = {
   getContextSnapshot(): {
     selectedText: string;
     hasSelection: boolean;
+    inLink: boolean;
+    linkHref: string | null;
+    linkText: string;
     inTable: boolean;
     tableStyle: string;
     inImage: boolean;
@@ -2399,6 +2744,7 @@ const editorAPI = {
     const { from, to } = editor.state.selection;
     const selectedText = from === to ? '' : editor.state.doc.textBetween(from, to, '\n', ' ');
     const marksInfo = inspectMarksAtCursor();
+    const linkInfo = getActiveLinkInfo();
     const pageCount = Math.max(1, getPageCount());
     const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
     const spellHit = getSpellcheckAtPos(editor.state, from);
@@ -2407,6 +2753,9 @@ const editorAPI = {
     return {
       selectedText,
       hasSelection: from !== to,
+      inLink: Boolean(linkInfo),
+      linkHref: linkInfo ? linkInfo.href : null,
+      linkText: linkInfo ? linkInfo.text : '',
       inTable: editor.isActive('table'),
       tableStyle: String(editor.getAttributes('table')?.tableStyle || 'modern'),
       inImage: Boolean(imgInfo),
@@ -2432,7 +2781,7 @@ const editorAPI = {
       currentPage,
       pageCount,
       misspelledWord: spellHit ? spellHit.word : null,
-      spellSuggestions: spellHit ? spellHit.suggestions : [],
+      spellSuggestions: spellHit?.suggestions ?? [],
       spellFrom: spellHit ? spellHit.from : null,
       spellTo: spellHit ? spellHit.to : null,
     };
@@ -2546,12 +2895,22 @@ const editorAPI = {
     return setSpellcheckViewEnabled(editor.view, Boolean(enabled));
   },
 
-  applySpellcheckResults(resultsObj: Record<string, string[]> | string): boolean {
+  applySpellcheckResults(resultsObj: Record<string, string[]> | string[] | string): boolean {
     const parsed =
       typeof resultsObj === 'string'
-        ? (JSON.parse(resultsObj) as Record<string, string[]>)
+        ? (JSON.parse(resultsObj) as Record<string, string[]> | string[])
         : resultsObj || {};
     applySpellcheckResultsToView(editor.view, parsed);
+    return true;
+  },
+
+  applySpellSuggestions(word: string, suggestions: string[]): boolean {
+    applySpellSuggestionsToView(editor.view, word, suggestions || []);
+    return true;
+  },
+
+  acceptDictionaryWord(word: string): boolean {
+    acceptDictionaryWordInView(editor.view, word);
     return true;
   },
 
@@ -2831,6 +3190,7 @@ const editorAPI = {
   findNext,
   replaceCurrent,
   replaceAll,
+  openLink: openHref,
 };
 
 window.editorAPI = editorAPI;

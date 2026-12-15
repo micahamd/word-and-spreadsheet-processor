@@ -89,6 +89,8 @@ function computePageMetrics(pageSetup: PageSetupLike): {
   };
 }
 
+let lastRenderKey = '';
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -97,9 +99,29 @@ function renderRuler(): void {
   const container = state.container;
   if (!container) return;
 
-  container.hidden = !state.visible;
-  container.style.display = state.visible ? '' : 'none';
-  if (!state.visible) return;
+  if (!state.visible) {
+    if (lastRenderKey === 'hidden') return;
+    lastRenderKey = 'hidden';
+    container.hidden = true;
+    container.style.display = 'none';
+    return;
+  }
+
+  const renderKey = [
+    state.pageWidthPx,
+    state.leftMarginPx,
+    state.rightMarginPx,
+    state.leftIndentPx,
+    state.firstLineIndentPx,
+    state.tabStops.join(','),
+  ].join('|');
+  if (renderKey === lastRenderKey && container.childElementCount > 0) {
+    return;
+  }
+  lastRenderKey = renderKey;
+
+  container.hidden = false;
+  container.style.display = '';
 
   const { pageWidthPx, leftMarginPx, rightMarginPx, leftIndentPx, firstLineIndentPx, tabStops } = state;
   const rightEdgePx = pageWidthPx - rightMarginPx;
