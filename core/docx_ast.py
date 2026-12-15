@@ -81,6 +81,8 @@ WPS_NS = 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape'
 W14_NS = 'http://schemas.microsoft.com/office/word/2010/wordml'
 W15_NS = 'http://schemas.microsoft.com/office/word/2012/wordml'
 XML_NS = 'http://www.w3.org/XML/1998/namespace'
+CP_NS = 'http://schemas.openxmlformats.org/package/2006/metadata/core-properties'
+DC_NS = 'http://purl.org/dc/elements/1.1/'
 
 _TWIPS_PER_INCH = 1440.0
 _EMU_PER_PX = 9525.0
@@ -4933,6 +4935,35 @@ def _strip_comments_metadata_in_overrides(
             )
 
 
+def _update_core_xml_author(core_bytes: bytes, doc_author: str, parser) -> Optional[bytes]:
+    """Update ``cp:lastModifiedBy`` (and missing/generic ``dc:creator``) in ``docProps/core.xml``."""
+    if not doc_author:
+        return None
+    core_root = etree.fromstring(core_bytes, parser)
+    lmb_el = core_root.find(f"{{{CP_NS}}}lastModifiedBy")
+    cur_lmb = (lmb_el.text or "").strip() if lmb_el is not None else ""
+    cr_el = core_root.find(f"{{{DC_NS}}}creator")
+    cur_cr = (cr_el.text or "").strip() if cr_el is not None else ""
+    changed = False
+    if lmb_el is None:
+        lmb_el = etree.SubElement(core_root, f"{{{CP_NS}}}lastModifiedBy")
+        lmb_el.text = doc_author
+        changed = True
+    elif cur_lmb != doc_author:
+        lmb_el.text = doc_author
+        changed = True
+    if cr_el is None:
+        cr_el = etree.SubElement(core_root, f"{{{DC_NS}}}creator")
+        cr_el.text = doc_author
+        changed = True
+    elif cur_cr.lower() in ("", "python-docx", "user") and cur_cr != doc_author:
+        cr_el.text = doc_author
+        changed = True
+    if not changed:
+        return None
+    return etree.tostring(core_root, encoding="UTF-8", xml_declaration=True, standalone=True)
+
+
 def preserve_docx_text(source, before, after, output_path):
     """Edit mapped blocks inside the original package and decline ambiguous conversions."""
     import shutil
@@ -4945,11 +4976,24 @@ def preserve_docx_text(source, before, after, output_path):
     old = before["doc"].get("content", [])
     new = after["doc"].get("content", [])
     review_changed = before.get("comments", []) != after.get("comments", [])
-    if old == new and not review_changed and not page_setup_changed:
-        shutil.copyfile(source, output_path)
-        return True
-
+    doc_author = str((after or {}).get("doc_author") or "").strip()
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
+
+    core_override: Optional[bytes] = None
+    if old == new and not review_changed and not page_setup_changed:
+        if doc_author:
+            try:
+                with zipfile.ZipFile(source) as zchk:
+                    if "docProps/core.xml" in zchk.namelist():
+                        core_override = _update_core_xml_author(
+                            zchk.read("docProps/core.xml"), doc_author, parser
+                        )
+            except Exception:
+                core_override = None
+        if core_override is None:
+            shutil.copyfile(source, output_path)
+            return True
+
     with zipfile.ZipFile(source) as original:
         names = set(original.namelist())
         if any(n.startswith("_xmlsignatures/") for n in names):
@@ -4961,6 +5005,14 @@ def preserve_docx_text(source, before, after, output_path):
             return False
 
         part_overrides: Dict[str, bytes] = {}
+        if core_override is not None:
+            part_overrides["docProps/core.xml"] = core_override
+        elif doc_author and "docProps/core.xml" in names:
+            updated_core = _update_core_xml_author(
+                original.read("docProps/core.xml"), doc_author, parser
+            )
+            if updated_core is not None:
+                part_overrides["docProps/core.xml"] = updated_core
         if page_setup_changed:
             if not _apply_in_place_page_setup_to_zip(
                 body, before_setup, after_setup, original, names, parser, part_overrides,
@@ -5247,6 +5299,10 @@ def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
                 page_setup[k] = v
 
     doc = DocxDocument()
+    doc_author = str(payload.get("doc_author") or "").strip() if isinstance(payload, dict) else ""
+    if doc_author:
+        doc.core_properties.author = doc_author
+        doc.core_properties.last_modified_by = doc_author
     usable_width_in = _configure_docx_section(doc.sections[0], page_setup, apply_title_pg=True)
     _apply_header_footer(doc.sections[0], page_setup)
 

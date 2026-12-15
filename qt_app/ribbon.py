@@ -1566,6 +1566,19 @@ class WordRibbon(QWidget):
         grp_comm.body_layout.addLayout(self._make_two_row_stack(self._comments_dock_btn, comm_nav_row))
         lay.addWidget(grp_comm)
 
+        # Group 3b: Collaboration
+        grp_collab = _RibbonGroup("Collaboration", page, horizontal=True)
+        btn_compare_combine = self._make_large_btn(
+            "Compare &&\nCombine",
+            "source_split",
+            "Compare & combine a collaborator's document with Track Changes and comments",
+        )
+        btn_compare_combine.clicked.connect(
+            lambda: self.actionTriggered.emit("compare_combine", None)
+        )
+        grp_collab.body_layout.addWidget(btn_compare_combine)
+        lay.addWidget(grp_collab)
+
         # Group 4: AI Assistant
         grp_ai = _RibbonGroup("AI Assistant", page, horizontal=True)
         self._ai_dock_btn = self._make_large_btn(

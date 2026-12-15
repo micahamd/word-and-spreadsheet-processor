@@ -127,6 +127,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "page_orientation": "portrait",
     "line_spacing": 1.15,
     "comment_author": _default_author(),
+    "author_initials": "",
+    "author_email": "",
     "zoom_pct": 100,
     "header_text": "",
     "footer_text": "",

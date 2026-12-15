@@ -509,6 +509,198 @@ def _merge_inline_nodes(nodes: List[dict]) -> List[dict]:
     return merged
 
 
+def _get_track_mark(marks: Optional[List[dict]]) -> Optional[dict]:
+    """Return the first ``insertion`` or ``deletion`` mark in ``marks``, or None."""
+    for m in marks or ():
+        if isinstance(m, dict) and m.get('type') in ('insertion', 'deletion'):
+            return m
+    return None
+
+
+def _has_authored_track_marks(node: Any) -> bool:
+    """Return True if ``node`` contains any ``insertion``/``deletion`` mark with non-empty author."""
+    if not isinstance(node, dict):
+        return False
+    if node.get('type') == 'text':
+        tm = _get_track_mark(node.get('marks'))
+        if tm is not None:
+            attrs = tm.get('attrs') or {}
+            if str(attrs.get('author') or '').strip():
+                return True
+        return False
+    return any(_has_authored_track_marks(ch) for ch in (node.get('content') or ()))
+
+
+def _collect_track_signatures(node: Any) -> set:
+    """Collect ``(type, changeId, author)`` tuples present on text nodes in ``node``."""
+    sigs: set = set()
+    if not isinstance(node, dict):
+        return sigs
+    if node.get('type') == 'text':
+        tm = _get_track_mark(node.get('marks'))
+        if tm is not None:
+            attrs = tm.get('attrs') or {}
+            sigs.add((
+                str(tm.get('type') or ''),
+                str(attrs.get('changeId') or ''),
+                str(attrs.get('author') or ''),
+            ))
+        return sigs
+    for ch in node.get('content') or ():
+        sigs.update(_collect_track_signatures(ch))
+    return sigs
+
+
+def _node_pre_edit_plain_text(node: Any) -> str:
+    """Extract plain text excluding ``insertion``-marked text (pre-edit text of a tracked node)."""
+    if not isinstance(node, dict):
+        return ''
+    ntype = node.get('type')
+    if ntype == 'text':
+        tm = _get_track_mark(node.get('marks'))
+        if tm is not None and tm.get('type') == 'insertion':
+            return ''
+        return str(node.get('text') or '')
+    if ntype in ('hardBreak', 'mathInline', 'mathBlock', 'crossRef', 'image'):
+        return _node_plain_text(node)
+    content = node.get('content') or []
+    if not content:
+        return ''
+    if ntype in _TEXTBLOCK_TYPES:
+        return ''.join(_node_pre_edit_plain_text(c) for c in content)
+    if ntype in ('tableRow',):
+        return ' | '.join(_node_pre_edit_plain_text(c).replace('\n', ' ').strip() for c in content)
+    return '\n'.join(_node_pre_edit_plain_text(c) for c in content if _node_pre_edit_plain_text(c))
+
+
+def _count_track_mark_groups(node: Any, exclude_sigs: Optional[set] = None) -> Tuple[int, int]:
+    """Count distinct ``(insertion, deletion)`` change groups inside ``node``."""
+    seen_ins: set = set()
+    seen_del: set = set()
+    anon_ins = 0
+    anon_del = 0
+    last_anon: Optional[str] = None
+
+    def _walk(cur: Any) -> None:
+        nonlocal anon_ins, anon_del, last_anon
+        if not isinstance(cur, dict):
+            return
+        if cur.get('type') == 'text':
+            tm = _get_track_mark(cur.get('marks'))
+            if tm is None or not str(cur.get('text') or ''):
+                last_anon = None
+                return
+            attrs = tm.get('attrs') or {}
+            kind = str(tm.get('type') or '')
+            cid = str(attrs.get('changeId') or '').strip()
+            author = str(attrs.get('author') or '')
+            if exclude_sigs and (kind, cid, author) in exclude_sigs:
+                last_anon = None
+                return
+            if cid:
+                last_anon = None
+                if kind == 'insertion':
+                    seen_ins.add(cid)
+                elif kind == 'deletion':
+                    seen_del.add(cid)
+            else:
+                if last_anon != kind:
+                    if kind == 'insertion':
+                        anon_ins += 1
+                    elif kind == 'deletion':
+                        anon_del += 1
+                    last_anon = kind
+            return
+        for ch in cur.get('content') or ():
+            _walk(ch)
+        last_anon = None
+
+    _walk(node)
+    return len(seen_ins) + anon_ins, len(seen_del) + anon_del
+
+
+def _collect_node_hunks(node: Any, fallback_author: str = '', fallback_date: str = '') -> List[dict]:
+    """Build preview hunks directly from tracked and untracked inline nodes inside ``node``."""
+    hunks: List[dict] = []
+
+    def _push(op: str, text: str, cid: str, author: str, date: str) -> None:
+        if not text:
+            return
+        if (
+            hunks
+            and hunks[-1]['op'] == op
+            and hunks[-1]['changeId'] == cid
+            and hunks[-1]['author'] == author
+        ):
+            hunks[-1]['text'] += text
+        else:
+            hunks.append({
+                'op': op,
+                'text': text,
+                'changeId': cid,
+                'author': author,
+                'date': date,
+            })
+
+    def _walk(cur: Any) -> None:
+        if not isinstance(cur, dict):
+            return
+        ntype = cur.get('type')
+        if ntype == 'text':
+            txt = str(cur.get('text') or '')
+            if not txt:
+                return
+            tm = _get_track_mark(cur.get('marks'))
+            if tm is None:
+                _push('equal', txt, '', fallback_author, fallback_date)
+            else:
+                attrs = tm.get('attrs') or {}
+                op = 'insert' if tm.get('type') == 'insertion' else 'delete'
+                _push(
+                    op,
+                    txt,
+                    str(attrs.get('changeId') or ''),
+                    str(attrs.get('author') or fallback_author),
+                    str(attrs.get('date') or fallback_date),
+                )
+            return
+        if ntype in ('hardBreak', 'mathInline', 'crossRef', 'image'):
+            txt = _node_plain_text(cur)
+            if txt:
+                _push('equal', txt, '', fallback_author, fallback_date)
+            return
+        for ch in cur.get('content') or ():
+            _walk(ch)
+
+    _walk(node)
+    return hunks
+
+
+def _max_ai_change_seq(blocks: List[dict]) -> int:
+    """Return the highest integer N from existing ``ai-N`` changeIds in ``blocks``."""
+    best = 0
+    pat = re.compile(r'^ai-(\d+)$')
+
+    def _walk(cur: Any) -> None:
+        nonlocal best
+        if not isinstance(cur, dict):
+            return
+        if cur.get('type') == 'text':
+            for m in cur.get('marks') or ():
+                if isinstance(m, dict) and m.get('type') in ('insertion', 'deletion'):
+                    cid = str((m.get('attrs') or {}).get('changeId') or '')
+                    hit = pat.match(cid)
+                    if hit:
+                        best = max(best, int(hit.group(1)))
+            return
+        for ch in cur.get('content') or ():
+            _walk(ch)
+
+    for blk in blocks or ():
+        _walk(blk)
+    return best
+
+
 def _add_track_mark_recursive(
     node: dict,
     kind: str,
@@ -516,10 +708,13 @@ def _add_track_mark_recursive(
     author: str,
     date: str,
     in_code_block: bool = False,
+    preserve_existing: bool = False,
 ) -> bool:
     """Recursively attach ``insertion`` or ``deletion`` mark to text nodes inside ``node``.
 
-    Returns True if at least one text node received the mark.
+    When ``preserve_existing`` is True, text nodes that already carry an ``insertion``
+    or ``deletion`` mark retain their existing mark and original author/date/changeId.
+    Returns True if at least one text node received the new mark.
     """
     if not isinstance(node, dict):
         return False
@@ -529,6 +724,8 @@ def _add_track_mark_recursive(
     if ntype == 'text':
         if in_code_block or not str(node.get('text') or ''):
             return False
+        if preserve_existing and _get_track_mark(node.get('marks')) is not None:
+            return False
         base_marks = _strip_track_marks(node.get('marks'))
         base_marks.append(_make_track_mark(kind, change_id, author, date))
         node['marks'] = base_marks
@@ -536,7 +733,11 @@ def _add_track_mark_recursive(
 
     changed = False
     for child in node.get('content') or []:
-        if _add_track_mark_recursive(child, kind, change_id, author, date, in_code_block=in_code_block):
+        if _add_track_mark_recursive(
+            child, kind, change_id, author, date,
+            in_code_block=in_code_block,
+            preserve_existing=preserve_existing,
+        ):
             changed = True
     return changed
 
@@ -575,6 +776,8 @@ def _pair_score(b1: dict, b2: dict, single_pair: bool) -> Optional[float]:
         if t1 not in _TEXTBLOCK_TYPES and t1 not in _CONTAINER_BLOCK_TYPES and t1 not in ('listItem', 'taskItem', 'tableRow', 'tableCell', 'tableHeader'):
             return None
         sim = _word_similarity(_node_plain_text(b1), _node_plain_text(b2))
+        if _has_authored_track_marks(b2):
+            sim = max(sim, _word_similarity(_node_plain_text(b1), _node_pre_edit_plain_text(b2)))
         if single_pair:
             return sim + 0.05
         threshold = 0.15 if t1 in (_CONTAINER_BLOCK_TYPES | {'listItem', 'taskItem', 'tableRow'}) else 0.20
@@ -583,6 +786,8 @@ def _pair_score(b1: dict, b2: dict, single_pair: bool) -> Optional[float]:
     # Allow caption <-> paragraph fallback when text closely matches (Markdown parses captions as paragraphs)
     if (t1 == 'caption' and t2 == 'paragraph') or (t1 == 'paragraph' and t2 == 'caption'):
         sim = _word_similarity(_node_plain_text(b1), _node_plain_text(b2))
+        if _has_authored_track_marks(b2):
+            sim = max(sim, _word_similarity(_node_plain_text(b1), _node_pre_edit_plain_text(b2)))
         if sim >= 0.45:
             return sim
     return None
@@ -679,57 +884,39 @@ def _align_block_sequences(orig_seq: List[dict], rev_seq: List[dict]) -> List[Tu
     return ops
 
 
-def compute_ast_track_changes(
-    original_doc: dict,
-    revised_markdown: str,
-    author: str = 'AI Assistant',
+def compute_ast_track_changes_from_docs(
+    orig_doc: dict,
+    rev_doc: dict,
+    author: str = 'Collaborator',
     date: Optional[str] = None,
 ) -> dict:
-    """Compute structural AST-level track changes between a ProseMirror doc and revised Markdown."""
-    from core.markdown_ast import markdown_to_prosemirror
+    """Compute structural AST-level track changes between two ProseMirror document ASTs.
 
-    eff_author = author or 'AI Assistant'
+    Preserves native Word/ProseMirror ``insertion`` and ``deletion`` marks in ``rev_doc``
+    that already carry an original ``author``/``date``/``changeId``, while marking any
+    untracked insertions or deletions with ``author`` and ``date``.
+    """
+    eff_author = author or 'Collaborator'
     stamp = date or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
-    if isinstance(original_doc, dict) and isinstance(original_doc.get('doc'), dict):
-        doc_node = original_doc['doc']
-    elif isinstance(original_doc, dict):
-        doc_node = original_doc
+    if isinstance(orig_doc, dict) and isinstance(orig_doc.get('doc'), dict):
+        orig_node = orig_doc['doc']
+    elif isinstance(orig_doc, dict):
+        orig_node = orig_doc
     else:
-        doc_node = {'type': 'doc', 'content': []}
+        orig_node = {'type': 'doc', 'content': []}
 
-    orig_blocks: List[dict] = copy.deepcopy(doc_node.get('content') or [])
-
-    raw_rev = (revised_markdown or '').replace('\r\n', '\n').replace('\r', '\n').strip()
-    stripped_rev = _strip_comment_action_blocks(raw_rev) if raw_rev else ''
-    rev_lines = stripped_rev.split('\n') if stripped_rev else []
-    rev_fence_blocks = _find_fenced_blocks(rev_lines) if rev_lines else []
-    if (
-        len(rev_fence_blocks) == 1
-        and rev_fence_blocks[0][2]
-        and rev_fence_blocks[0][2] not in _REWRITE_FENCE_LABELS
-        and any(isinstance(b, dict) and b.get('type') == 'codeBlock' for b in orig_blocks)
-        and not any(
-            ln.strip()
-            for idx, ln in enumerate(rev_lines)
-            if idx < rev_fence_blocks[0][0] or idx > rev_fence_blocks[0][1]
-        )
-    ):
-        revised_md = stripped_rev
+    if isinstance(rev_doc, dict) and isinstance(rev_doc.get('doc'), dict):
+        rev_node_doc = rev_doc['doc']
+    elif isinstance(rev_doc, dict):
+        rev_node_doc = rev_doc
     else:
-        revised_md = extract_ai_rewrite_text(revised_markdown or '')
-    if revised_md.strip():
-        rev_payload = markdown_to_prosemirror(revised_md)
-        rev_blocks: List[dict] = (rev_payload.get('doc') or {}).get('content') or []
-    else:
-        has_orig_content = any(
-            _node_plain_text(b).strip() or b.get('type') not in _TEXTBLOCK_TYPES
-            for b in orig_blocks
-            if isinstance(b, dict)
-        )
-        rev_blocks = [] if has_orig_content else copy.deepcopy(orig_blocks)
+        rev_node_doc = {'type': 'doc', 'content': []}
 
-    change_seq = 0
+    orig_blocks: List[dict] = copy.deepcopy(orig_node.get('content') or [])
+    rev_blocks: List[dict] = copy.deepcopy(rev_node_doc.get('content') or [])
+
+    change_seq = max(_max_ai_change_seq(orig_blocks), _max_ai_change_seq(rev_blocks))
     insertions_count = 0
     deletions_count = 0
 
@@ -749,17 +936,311 @@ def compute_ast_track_changes(
         return copied, None
 
     def _make_inserted_node(rev_node: dict) -> Tuple[dict, Optional[str]]:
+        nonlocal insertions_count, deletions_count
         copied = copy.deepcopy(rev_node)
+        existing_sigs = _collect_track_signatures(copied)
         cid = f'ai-{change_seq + 1}'
-        if _add_track_mark_recursive(copied, 'insertion', cid, eff_author, stamp):
-            nonlocal insertions_count
+        stamped_new = _add_track_mark_recursive(
+            copied, 'insertion', cid, eff_author, stamp, preserve_existing=True
+        )
+        if stamped_new:
             _next_id()
             insertions_count += 1
-            return copied, cid
-        return copied, None
+        if existing_sigs:
+            ex_ins, ex_del = _count_track_mark_groups(rev_node)
+            insertions_count += ex_ins
+            deletions_count += ex_del
+        return copied, (cid if stamped_new else None)
+
+    def _diff_markable_textblock_preserving_marks(
+        orig_blk: dict,
+        rev_blk: dict,
+    ) -> Tuple[dict, bool, List[dict]]:
+        nonlocal insertions_count, deletions_count
+        orig_content = orig_blk.get('content') or []
+        rev_content = rev_blk.get('content') or []
+        orig_track_sigs = _collect_track_signatures(orig_blk)
+
+        # Partition rev_content into pre-edit tokens (untracked + deletions + marks already in orig)
+        # and newly introduced collaborator insertions keyed by character offset in rev_pre.
+        buf_chars: List[str] = []
+        buf_marks: List[List[dict]] = []
+        ins_at_char: Dict[int, List[dict]] = {}
+        raw_atoms: List[Tuple[int, dict]] = []
+
+        for node in rev_content:
+            if not isinstance(node, dict):
+                continue
+            if node.get('type') == 'text':
+                txt = str(node.get('text') or '')
+                if not txt:
+                    continue
+                marks = [copy.deepcopy(m) for m in (node.get('marks') or []) if isinstance(m, dict)]
+                tm = _get_track_mark(marks)
+                is_new_ins = False
+                if tm is not None and tm.get('type') == 'insertion':
+                    attrs = tm.get('attrs') or {}
+                    sig = ('insertion', str(attrs.get('changeId') or ''), str(attrs.get('author') or ''))
+                    if sig not in orig_track_sigs and (str(attrs.get('author') or '').strip() or not orig_track_sigs):
+                        is_new_ins = True
+                if is_new_ins:
+                    ins_at_char.setdefault(len(buf_chars), []).append(copy.deepcopy(node))
+                else:
+                    for ch in txt:
+                        buf_chars.append(ch)
+                        buf_marks.append(marks)
+            else:
+                raw_atoms.append((len(buf_chars), copy.deepcopy(node)))
+
+        full_text = ''.join(buf_chars)
+        rev_pre_tokens: List[dict] = []
+        atom_idx = 0
+
+        def _push_atoms_at(pos: int) -> None:
+            nonlocal atom_idx
+            while atom_idx < len(raw_atoms) and raw_atoms[atom_idx][0] <= pos:
+                apos, anode = raw_atoms[atom_idx]
+                rev_pre_tokens.append({
+                    'key': _atom_key(anode),
+                    'kind': 'atom',
+                    'node': anode,
+                    'char_start': apos,
+                    'char_end': apos,
+                })
+                atom_idx += 1
+
+        for m in _TOKEN_RE.finditer(full_text):
+            s_idx, e_idx = m.start(), m.end()
+            _push_atoms_at(s_idx)
+            tok_str = m.group(0)
+            segments: List[Tuple[str, List[dict]]] = []
+            cur_chars: List[str] = [full_text[s_idx]]
+            cur_marks = buf_marks[s_idx]
+            for pos in range(s_idx + 1, e_idx):
+                if buf_marks[pos] == cur_marks:
+                    cur_chars.append(full_text[pos])
+                else:
+                    segments.append((''.join(cur_chars), copy.deepcopy(cur_marks)))
+                    cur_chars = [full_text[pos]]
+                    cur_marks = buf_marks[pos]
+            segments.append((''.join(cur_chars), copy.deepcopy(cur_marks)))
+            rev_pre_tokens.append({
+                'key': tok_str,
+                'kind': 'text',
+                'text': tok_str,
+                'segments': segments,
+                'char_start': s_idx,
+                'char_end': e_idx,
+            })
+        _push_atoms_at(len(full_text))
+
+        orig_tokens = _tokenize_inline(orig_content)
+        orig_keys = [t['key'] for t in orig_tokens]
+        rev_pre_keys = [t['key'] for t in rev_pre_tokens]
+
+        matcher = difflib.SequenceMatcher(None, orig_keys, rev_pre_keys, autojunk=False)
+        emitted_nodes: List[dict] = []
+        hunks: List[dict] = []
+        modified = False
+        seen_existing_cids: set = set()
+        flushed_pos = -1
+
+        def _append_hunk(op: str, text: str, cid: str, h_author: str = eff_author, h_date: str = stamp) -> None:
+            if not text:
+                return
+            if (
+                hunks
+                and hunks[-1]['op'] == op
+                and hunks[-1]['changeId'] == cid
+                and hunks[-1]['author'] == h_author
+            ):
+                hunks[-1]['text'] += text
+            else:
+                hunks.append({
+                    'op': op,
+                    'text': text,
+                    'changeId': cid,
+                    'author': h_author,
+                    'date': h_date,
+                })
+
+        def _record_preserved_mark(tm: dict) -> None:
+            nonlocal insertions_count, deletions_count, modified
+            kind = str(tm.get('type') or '')
+            attrs = tm.get('attrs') or {}
+            cid = str(attrs.get('changeId') or '')
+            t_author = str(attrs.get('author') or '')
+            if (kind, cid, t_author) in orig_track_sigs:
+                return
+            modified = True
+            key = (kind, cid, t_author) if cid else None
+            if key is not None:
+                if key in seen_existing_cids:
+                    return
+                seen_existing_cids.add(key)
+            if kind == 'insertion':
+                insertions_count += 1
+            elif kind == 'deletion':
+                deletions_count += 1
+
+        def _flush_ins_up_to(limit_pos: int) -> None:
+            nonlocal flushed_pos
+            if not ins_at_char:
+                return
+            positions = sorted(p for p in ins_at_char if flushed_pos < p <= limit_pos)
+            for pos in positions:
+                for inode in ins_at_char[pos]:
+                    emitted_nodes.append(copy.deepcopy(inode))
+                    txt = str(inode.get('text') or '')
+                    tm = _get_track_mark(inode.get('marks'))
+                    if tm is not None:
+                        _record_preserved_mark(tm)
+                        attrs = tm.get('attrs') or {}
+                        _append_hunk(
+                            'insert',
+                            txt,
+                            str(attrs.get('changeId') or ''),
+                            str(attrs.get('author') or eff_author),
+                            str(attrs.get('date') or stamp),
+                        )
+                flushed_pos = pos
+
+        def _emit_preserved_segment(seg_txt: str, seg_marks: List[dict]) -> None:
+            node: Dict[str, Any] = {'type': 'text', 'text': seg_txt}
+            if seg_marks:
+                node['marks'] = copy.deepcopy(seg_marks)
+            emitted_nodes.append(node)
+            tm = _get_track_mark(seg_marks)
+            if tm is not None:
+                attrs = tm.get('attrs') or {}
+                sig = (str(tm.get('type') or ''), str(attrs.get('changeId') or ''), str(attrs.get('author') or ''))
+                if sig not in orig_track_sigs:
+                    _record_preserved_mark(tm)
+                    op = 'insert' if tm.get('type') == 'insertion' else 'delete'
+                    _append_hunk(
+                        op,
+                        seg_txt,
+                        str(attrs.get('changeId') or ''),
+                        str(attrs.get('author') or eff_author),
+                        str(attrs.get('date') or stamp),
+                    )
+                    return
+            _append_hunk('equal', seg_txt, '')
+
+        def _emit_delete_tokens(toks: List[dict]) -> None:
+            nonlocal deletions_count, modified
+            has_text_or_atom = any(
+                t['kind'] == 'text' or (t['node'].get('type') != 'hardBreak' and _node_plain_text(t['node']))
+                for t in toks
+            )
+            if not has_text_or_atom:
+                if any(t['kind'] == 'atom' for t in toks):
+                    modified = True
+                return
+            cid = _next_id()
+            emitted_any_mark = False
+            for tok in toks:
+                if tok['kind'] == 'text':
+                    for seg_txt, seg_marks in tok['segments']:
+                        if not seg_txt:
+                            continue
+                        marks = _strip_track_marks(seg_marks)
+                        marks.append(_make_track_mark('deletion', cid, eff_author, stamp))
+                        emitted_nodes.append({'type': 'text', 'text': seg_txt, 'marks': marks})
+                        emitted_any_mark = True
+                    _append_hunk('delete', tok['text'], cid)
+                else:
+                    atom = tok['node']
+                    atom_txt = _node_plain_text(atom)
+                    if atom_txt:
+                        marks = [_make_track_mark('deletion', cid, eff_author, stamp)]
+                        emitted_nodes.append({'type': 'text', 'text': atom_txt, 'marks': marks})
+                        emitted_any_mark = True
+                        _append_hunk('delete', atom_txt, cid)
+            if emitted_any_mark:
+                deletions_count += 1
+                modified = True
+
+        def _emit_rev_insert_tokens(toks: List[dict]) -> None:
+            nonlocal insertions_count, modified
+            new_cid: Optional[str] = None
+            emitted_any_new = False
+            for rtok in toks:
+                _flush_ins_up_to(rtok['char_start'])
+                if rtok['kind'] == 'text':
+                    for seg_txt, seg_marks in rtok['segments']:
+                        if not seg_txt:
+                            continue
+                        tm = _get_track_mark(seg_marks)
+                        if tm is not None:
+                            _emit_preserved_segment(seg_txt, seg_marks)
+                        else:
+                            if new_cid is None:
+                                new_cid = _next_id()
+                            marks = _strip_track_marks(seg_marks)
+                            marks.append(_make_track_mark('insertion', new_cid, eff_author, stamp))
+                            emitted_nodes.append({'type': 'text', 'text': seg_txt, 'marks': marks})
+                            emitted_any_new = True
+                            _append_hunk('insert', seg_txt, new_cid)
+                else:
+                    atom = copy.deepcopy(rtok['node'])
+                    emitted_nodes.append(atom)
+                    modified = True
+                    atom_txt = _node_plain_text(atom)
+                    if atom_txt:
+                        _append_hunk('insert', atom_txt, new_cid or '')
+            if emitted_any_new:
+                insertions_count += 1
+                modified = True
+
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == 'equal':
+                for otok, rtok in zip(orig_tokens[i1:i2], rev_pre_tokens[j1:j2]):
+                    _flush_ins_up_to(rtok['char_start'])
+                    if rtok['kind'] == 'text':
+                        rtok_has_new_track = any(
+                            _get_track_mark(sm) is not None for _, sm in rtok['segments']
+                        )
+                        if rtok_has_new_track:
+                            for seg_txt, seg_marks in rtok['segments']:
+                                _emit_preserved_segment(seg_txt, seg_marks)
+                        else:
+                            src_tok = otok if otok['kind'] == 'text' else rtok
+                            for seg_txt, seg_marks in src_tok['segments']:
+                                node: Dict[str, Any] = {'type': 'text', 'text': seg_txt}
+                                if seg_marks:
+                                    node['marks'] = copy.deepcopy(seg_marks)
+                                emitted_nodes.append(node)
+                            _append_hunk('equal', src_tok['text'], '')
+                    else:
+                        atom = copy.deepcopy(otok['node'] if otok['kind'] == 'atom' else rtok['node'])
+                        emitted_nodes.append(atom)
+                        _append_hunk('equal', _node_plain_text(atom), '')
+            elif tag == 'delete':
+                _emit_delete_tokens(orig_tokens[i1:i2])
+            elif tag == 'insert':
+                _emit_rev_insert_tokens(rev_pre_tokens[j1:j2])
+            elif tag == 'replace':
+                _emit_delete_tokens(orig_tokens[i1:i2])
+                _emit_rev_insert_tokens(rev_pre_tokens[j1:j2])
+
+        _flush_ins_up_to(len(full_text))
+
+        out_blk: Dict[str, Any] = {'type': orig_blk['type']}
+        if orig_blk.get('attrs'):
+            out_blk['attrs'] = copy.deepcopy(orig_blk['attrs'])
+        merged_inline = _merge_inline_nodes(emitted_nodes)
+        if merged_inline:
+            out_blk['content'] = merged_inline
+        return out_blk, modified, hunks
 
     def _diff_markable_textblock(orig_blk: dict, rev_blk: dict) -> Tuple[dict, bool, List[dict]]:
         nonlocal insertions_count, deletions_count
+        if orig_blk == rev_blk:
+            return copy.deepcopy(orig_blk), False, []
+        if _has_authored_track_marks(rev_blk):
+            return _diff_markable_textblock_preserving_marks(orig_blk, rev_blk)
+
         orig_content = orig_blk.get('content') or []
         rev_content = rev_blk.get('content') or []
 
@@ -1043,13 +1524,15 @@ def compute_ast_track_changes(
             )
             if merged_items:
                 out_list['content'] = merged_items
-            before_txt = _node_plain_text(orig_blk)
-            after_txt = _node_plain_text(rev_blk)
-            hunks = (
-                compute_track_change_hunks(before_txt, after_txt, author=eff_author, date=stamp)
-                if any_changed
-                else []
-            )
+            if any_changed and _has_authored_track_marks(out_list):
+                hunks = _collect_node_hunks(out_list, eff_author, stamp)
+            elif any_changed:
+                hunks = compute_track_change_hunks(
+                    _node_plain_text(orig_blk), _node_plain_text(rev_blk),
+                    author=eff_author, date=stamp,
+                )
+            else:
+                hunks = []
             return out_list, any_changed, hunks
 
         if btype in ('listItem', 'taskItem', 'blockquote'):
@@ -1065,13 +1548,15 @@ def compute_ast_track_changes(
             )
             if merged_inner:
                 out_box['content'] = merged_inner
-            before_txt = _node_plain_text(orig_blk)
-            after_txt = _node_plain_text(rev_blk)
-            hunks = (
-                compute_track_change_hunks(before_txt, after_txt, author=eff_author, date=stamp)
-                if any_changed
-                else []
-            )
+            if any_changed and _has_authored_track_marks(out_box):
+                hunks = _collect_node_hunks(out_box, eff_author, stamp)
+            elif any_changed:
+                hunks = compute_track_change_hunks(
+                    _node_plain_text(orig_blk), _node_plain_text(rev_blk),
+                    author=eff_author, date=stamp,
+                )
+            else:
+                hunks = []
             return out_box, any_changed, hunks
 
         if btype == 'table':
@@ -1110,13 +1595,15 @@ def compute_ast_track_changes(
                                 cells.append({'type': 'tableCell', 'content': [{'type': 'paragraph'}]})
                             r['content'] = cells
                 out_tbl['content'] = merged_rows
-            before_txt = _node_plain_text(orig_blk)
-            after_txt = _node_plain_text(rev_blk)
-            hunks = (
-                compute_track_change_hunks(before_txt, after_txt, author=eff_author, date=stamp)
-                if any_changed
-                else []
-            )
+            if any_changed and _has_authored_track_marks(out_tbl):
+                hunks = _collect_node_hunks(out_tbl, eff_author, stamp)
+            elif any_changed:
+                hunks = compute_track_change_hunks(
+                    _node_plain_text(orig_blk), _node_plain_text(rev_blk),
+                    author=eff_author, date=stamp,
+                )
+            else:
+                hunks = []
             return out_tbl, any_changed, hunks
 
         # Exact-matched non-textblock atom/leaf (horizontalRule, pageBreak, sectionBreak, image, mathBlock)
@@ -1175,18 +1662,22 @@ def compute_ast_track_changes(
             merged_blocks.append(ins_blk)
             blocks_inserted += 1
             after_txt = _node_plain_text(r_blk)
-            preview_items.append({
-                'kind': 'inserted',
-                'block_type': str(r_blk.get('type') or 'paragraph'),
-                'before': '',
-                'after': after_txt,
-                'hunks': [{
+            if _has_authored_track_marks(r_blk):
+                ins_hunks = _collect_node_hunks(ins_blk, eff_author, stamp)
+            else:
+                ins_hunks = [{
                     'op': 'insert',
                     'text': after_txt,
                     'changeId': cid or '',
                     'author': eff_author,
                     'date': stamp,
-                }] if after_txt else [],
+                }] if after_txt else []
+            preview_items.append({
+                'kind': 'inserted',
+                'block_type': str(r_blk.get('type') or 'paragraph'),
+                'before': '',
+                'after': after_txt,
+                'hunks': ins_hunks,
             })
 
     if not merged_blocks:
@@ -1201,3 +1692,58 @@ def compute_ast_track_changes(
         'deletions_count': deletions_count,
         'preview_items': preview_items,
     }
+
+
+def compute_ast_track_changes(
+    original_doc: dict,
+    revised_markdown: str,
+    author: str = 'AI Assistant',
+    date: Optional[str] = None,
+) -> dict:
+    """Compute structural AST-level track changes between a ProseMirror doc and revised Markdown."""
+    from core.markdown_ast import markdown_to_prosemirror
+
+    if isinstance(original_doc, dict) and isinstance(original_doc.get('doc'), dict):
+        doc_node = original_doc['doc']
+    elif isinstance(original_doc, dict):
+        doc_node = original_doc
+    else:
+        doc_node = {'type': 'doc', 'content': []}
+
+    orig_blocks: List[dict] = doc_node.get('content') or []
+
+    raw_rev = (revised_markdown or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+    stripped_rev = _strip_comment_action_blocks(raw_rev) if raw_rev else ''
+    rev_lines = stripped_rev.split('\n') if stripped_rev else []
+    rev_fence_blocks = _find_fenced_blocks(rev_lines) if rev_lines else []
+    if (
+        len(rev_fence_blocks) == 1
+        and rev_fence_blocks[0][2]
+        and rev_fence_blocks[0][2] not in _REWRITE_FENCE_LABELS
+        and any(isinstance(b, dict) and b.get('type') == 'codeBlock' for b in orig_blocks)
+        and not any(
+            ln.strip()
+            for idx, ln in enumerate(rev_lines)
+            if idx < rev_fence_blocks[0][0] or idx > rev_fence_blocks[0][1]
+        )
+    ):
+        revised_md = stripped_rev
+    else:
+        revised_md = extract_ai_rewrite_text(revised_markdown or '')
+    if revised_md.strip():
+        rev_payload = markdown_to_prosemirror(revised_md)
+        rev_blocks: List[dict] = (rev_payload.get('doc') or {}).get('content') or []
+    else:
+        has_orig_content = any(
+            _node_plain_text(b).strip() or b.get('type') not in _TEXTBLOCK_TYPES
+            for b in orig_blocks
+            if isinstance(b, dict)
+        )
+        rev_blocks = [] if has_orig_content else copy.deepcopy(orig_blocks)
+
+    return compute_ast_track_changes_from_docs(
+        doc_node,
+        {'type': 'doc', 'content': rev_blocks},
+        author=author or 'AI Assistant',
+        date=date,
+    )

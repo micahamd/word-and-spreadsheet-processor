@@ -67,8 +67,10 @@ from core.docx_ast import preserve_docx_text
 from core.publishing import publish
 from core.spellcheck import get_spell_checker
 from qt_app.ai_dock import AIChatDock, AISettingsQtDialog
+from qt_app.author_dialog import AuthorProfileDialog
 from qt_app.command_palette import CommandEntry, CommandPaletteDialog
 from qt_app.comments_dock import CommentsReviewDock
+from qt_app.compare_dialog import CompareCombineDialog
 from qt_app.diff_preview_dialog import AIDiffPreviewDialog
 from qt_app.editor_view import EditorSchemeHandler, WordDocumentTab, register_app_scheme
 from qt_app.navigator_dock import NavigatorDock
@@ -667,6 +669,16 @@ class NoteProcessorWindow(QMainWindow):
 
         file_menu.addSeparator()
 
+        act_compare_combine = QAction("Compare && &Combine Documents...", self)
+        act_compare_combine.triggered.connect(self._open_compare_combine_dialog)
+        file_menu.addAction(act_compare_combine)
+
+        act_author_profile = QAction("Author &Profile...", self)
+        act_author_profile.triggered.connect(self._open_author_profile_dialog)
+        file_menu.addAction(act_author_profile)
+
+        file_menu.addSeparator()
+
         act_close_tab = QAction("&Close Tab", self)
         act_close_tab.setShortcut(QKeySequence("Ctrl+W"))
         act_close_tab.triggered.connect(
@@ -1033,7 +1045,7 @@ class NoteProcessorWindow(QMainWindow):
         self.navigator_dock.headingClicked.connect(self._on_navigator_heading_clicked)
 
         # Comments & Track Changes dock signals
-        self.comments_dock.set_author_requested.connect(self._prompt_author_name)
+        self.comments_dock.set_author_requested.connect(self._open_author_profile_dialog)
         self.comments_dock.add_comment_requested.connect(
             lambda: self._handle_action("add_comment", None)
         )
@@ -1847,6 +1859,7 @@ class NoteProcessorWindow(QMainWindow):
         return self._write_word_tab_to_path(doc, out_path, is_markdown=is_md)
 
     def _serialize_word(self, tab, payload, path):
+        payload["doc_author"] = self._author_profile()[0]
         if (tab.docx_baseline and tab.saved_stamp and file_stamp(tab.file_path) == tab.saved_stamp
                 and preserve_docx_text(tab.file_path, tab.docx_baseline, payload, path)):
             return True
@@ -2165,6 +2178,7 @@ class NoteProcessorWindow(QMainWindow):
         form = QFormLayout(dialog)
         title = QLineEdit(os.path.splitext(doc.tab_title)[0])
         author = QLineEdit()
+        author.setText(self._author_profile()[0])
         language = QLineEdit("en")
         output = QComboBox()
         output.addItems(["EPUB 3", "Standalone HTML"])
@@ -2638,6 +2652,9 @@ class NoteProcessorWindow(QMainWindow):
             return
         if action == "export_html":
             self.export_html()
+            return
+        if action == "compare_combine":
+            self._open_compare_combine_dialog()
             return
         if action == "toggle_theme":
             self.settings = toggle_theme_mode(self.settings)
@@ -3153,6 +3170,7 @@ class NoteProcessorWindow(QMainWindow):
             CommandEntry("file.save_docx", "Save As Word (.docx)...", "File", "Ctrl+Shift+S", lambda: self.save_file_as(".docx"), "export word"),
             CommandEntry("file.save_md", "Save As Markdown (.md)...", "File", "", lambda: self.save_file_as(".md"), "export markdown"),
             CommandEntry("file.publish", "Publish Book or Reading Page", "File", "", self.publish_book, "epub html contents"),
+            CommandEntry("file.author_profile", "Author Profile...", "File", "", self._open_author_profile_dialog, "author name initials profile word"),
             CommandEntry("file.export_pdf", "Export PDF...", "File", "", self.export_pdf, "print pdf"),
             CommandEntry("file.print", "File: Print...", "File", "Ctrl+Shift+P", self.print_document, "print physical printer"),
             CommandEntry("file.print_preview", "Print Preview", "File", "Ctrl+P",
@@ -3241,6 +3259,7 @@ class NoteProcessorWindow(QMainWindow):
                 CommandEntry("review.accept_change", "Accept Change", "Review", "", lambda: self._handle_action("accept_change", None), "track changes"),
                 CommandEntry("review.reject_change", "Reject Change", "Review", "", lambda: self._handle_action("reject_change", None), "track changes"),
                 CommandEntry("review.add_comment", "Add Comment...", "Review", "", lambda: self._handle_action("add_comment", None), "annotation note"),
+                CommandEntry("review.compare_combine", "Compare & Combine Documents...", "Review", "", self._open_compare_combine_dialog, "compare combine merge diff word"),
                 CommandEntry("review.spellcheck", "Toggle Spellcheck", "Review", "", lambda: self._handle_action("toggle_spellcheck", None), "spelling dictionary"),
                 # View
                 CommandEntry("view.print_layout", "Print Layout (Paginated)", "View", "", lambda: self._handle_action("view_mode_changed", "print"), "pages view mode"),
@@ -3514,12 +3533,12 @@ class NoteProcessorWindow(QMainWindow):
             )
             return
 
-        author = str(self.settings.get("comment_author") or "User").strip() or "User"
+        author, initials, _email = self._author_profile()
         quote = str(res.get("quote") or "")
         thread = {
             "id": cid,
             "author": author,
-            "initials": comments_manager.make_initials(author),
+            "initials": initials,
             "date": comments_manager.now_iso_utc(),
             "text": text.strip(),
             "quote": quote,
@@ -3536,22 +3555,125 @@ class NoteProcessorWindow(QMainWindow):
         self.comments_dock.raise_()
         self.comments_dock.highlight_comment(cid)
 
-    def _prompt_author_name(self) -> None:
-        cur = str(self.settings.get("comment_author") or "User")
-        new_name, ok = QInputDialog.getText(
-            self,
-            "Reviewer Author",
-            "Enter author name for comments and tracked changes:",
-            text=cur,
+    def _author_profile(self) -> Tuple[str, str, str]:
+        name = str(self.settings.get("comment_author") or "User").strip() or "User"
+        initials = (
+            str(self.settings.get("author_initials") or "").strip()
+            or comments_manager.make_initials(name)
         )
-        if not ok or not new_name.strip():
+        email = str(self.settings.get("author_email") or "").strip()
+        return (name, initials, email)
+
+    def _open_author_profile_dialog(self) -> None:
+        name, initials, email = self._author_profile()
+        dlg = AuthorProfileDialog(
+            name=name,
+            initials=initials,
+            email=email,
+            dark=is_dark_theme(self.settings),
+            accent=self._active_accent(),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        cleaned = new_name.strip()
-        self.settings["comment_author"] = cleaned
+        new_name, new_initials, new_email = dlg.values()
+        self.settings["comment_author"] = new_name
+        self.settings["author_initials"] = new_initials
+        self.settings["author_email"] = new_email
         self._persist_settings()
-        self.comments_dock.set_author_name(cleaned)
+        self.comments_dock.set_author_name(new_name)
         for wtab in self._iter_word_tabs():
-            wtab.set_author(cleaned)
+            wtab.set_author(new_name)
+        self.statusBar().showMessage(f"Author profile updated: {new_name} ({new_initials})", 3500)
+
+    def _open_compare_combine_dialog(self) -> None:
+        doc = self._current_word_tab()
+        if doc is None:
+            QMessageBox.information(
+                self,
+                "Compare & Combine",
+                "Open or select a Word document tab to compare and combine.",
+            )
+            return
+        if doc.source_editor.document().isModified():
+            QMessageBox.warning(
+                self,
+                "Unapplied Markdown",
+                "Apply or discard your Markdown source edits before comparing documents.",
+            )
+            return
+        try:
+            base_payload = doc.get_payload_sync(strict=True)
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "Compare & Combine", str(exc))
+            return
+
+        dlg = CompareCombineDialog(
+            base_title=doc.tab_title or "Document",
+            base_payload=base_payload,
+            default_dir=self._default_dialog_dir(),
+            dark=is_dark_theme(self.settings),
+            accent=self._active_accent(),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        res = dlg.result_data()
+        if not isinstance(res, dict):
+            return
+
+        merged_doc = res.get("merged_doc")
+        merged_comments = list(res.get("merged_comments") or [])
+        page_setup = res.get("page_setup") or copy.deepcopy(
+            base_payload.get("page_setup") or DEFAULT_PAGE_SETUP
+        )
+        ast_changes = _extract_ast_track_changes(merged_doc)
+        ins_cnt = int(res.get("insertions_count") or 0)
+        del_cnt = int(res.get("deletions_count") or 0)
+
+        if dlg.open_as_new():
+            new_tab = self.new_document_tab(f"Combined - {doc.tab_title}")
+            new_tab.load_payload(
+                {
+                    "doc": merged_doc,
+                    "comments": merged_comments,
+                    "page_setup": page_setup,
+                }
+            )
+            new_tab._track_changes = ast_changes
+            new_tab.set_dirty(True)
+            status_msg = (
+                f"Opened combined copy (+{ins_cnt}/-{del_cnt}, {len(merged_comments)} comment threads)"
+            )
+        else:
+            ok = doc.apply_structured_track_changes(merged_doc)
+            if not ok:
+                QMessageBox.warning(
+                    self,
+                    "Compare & Combine",
+                    "Could not apply tracked changes to the current document.",
+                )
+                return
+            doc._comments = list(merged_comments)
+            doc.set_comments_meta(doc._comments)
+            doc._track_changes = ast_changes
+            doc.set_dirty(True)
+            status_msg = (
+                f"Combined changes into current document (+{ins_cnt}/-{del_cnt}, {len(doc._comments)} comment threads)"
+            )
+
+        self.comments_dock.update_comments(merged_comments)
+        self.comments_dock.update_track_changes(ast_changes)
+        if ast_changes and not merged_comments:
+            self.comments_dock.tabs.setCurrentIndex(1)
+        else:
+            self.comments_dock.tabs.setCurrentIndex(0)
+        self.comments_dock.show()
+        self.comments_dock.raise_()
+        self.statusBar().showMessage(status_msg, 5000)
+
+    def _prompt_author_name(self) -> None:
+        self._open_author_profile_dialog()
 
     def _on_navigator_heading_clicked(self, index: int) -> None:
         doc = self._current_word_tab()
@@ -3568,7 +3690,7 @@ class NoteProcessorWindow(QMainWindow):
         doc = self._current_word_tab()
         if doc is None or not reply_text.strip():
             return
-        author = str(self.settings.get("comment_author") or "User").strip() or "User"
+        author, initials, _email = self._author_profile()
         for thread in doc._comments:
             if isinstance(thread, dict) and str(thread.get("id") or "") == cid:
                 replies = thread.setdefault("replies", [])
@@ -3576,7 +3698,7 @@ class NoteProcessorWindow(QMainWindow):
                     {
                         "id": comments_manager.next_comment_id(replies, "r"),
                         "author": author,
-                        "initials": comments_manager.make_initials(author),
+                        "initials": initials,
                         "date": comments_manager.now_iso_utc(),
                         "text": reply_text.strip(),
                     }
