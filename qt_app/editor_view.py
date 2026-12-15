@@ -199,6 +199,7 @@ class EditorBridge(QObject):
     spellcheckRequested = Signal(str)
     addDictionaryWordRequested = Signal(str)
     rulerMarginsChanged = Signal(float, float)
+    headerFooterChanged = Signal(str, str)
 
     @staticmethod
     def _parse_json(payload_json: str, expected_type: type) -> Any:
@@ -268,6 +269,10 @@ class EditorBridge(QObject):
         except (TypeError, ValueError):
             return
         self.rulerMarginsChanged.emit(left_val, right_val)
+
+    @Slot(str, str)
+    def notifyHeaderFooterChanged(self, header_text: str, footer_text: str) -> None:
+        self.headerFooterChanged.emit(str(header_text or ""), str(footer_text or ""))
 
 
 class _WordWebEngineView(QWebEngineView):
@@ -482,6 +487,8 @@ class WordDocumentTab(QWidget):
         self.replace_input.setMinimumWidth(160)
 
         self.case_checkbox = QCheckBox("Match case", self.find_bar)
+        self._whole_word_cb = QCheckBox("Whole word", self.find_bar)
+        self._regex_cb = QCheckBox("Regex", self.find_bar)
         self.find_status_label = QLabel("", self.find_bar)
         self.find_status_label.setMinimumWidth(68)
 
@@ -502,6 +509,8 @@ class WordDocumentTab(QWidget):
             self._replace_btn,
             self._replace_all_btn,
             self.case_checkbox,
+            self._whole_word_cb,
+            self._regex_cb,
             self.find_status_label,
         ):
             find_layout.addWidget(w)
@@ -594,6 +603,7 @@ class WordDocumentTab(QWidget):
         self.bridge.spellcheckRequested.connect(self._on_bridge_spellcheck_requested)
         self.bridge.addDictionaryWordRequested.connect(self._on_bridge_add_dictionary_word)
         self.bridge.rulerMarginsChanged.connect(self._on_bridge_ruler_margins_changed)
+        self.bridge.headerFooterChanged.connect(self._on_bridge_header_footer_changed)
         self._spellcheckBatchReady.connect(self._on_spellcheck_batch_ready)
         self.web_view.loadFinished.connect(self._apply_native_zoom)
 
@@ -761,6 +771,12 @@ class WordDocumentTab(QWidget):
             self.is_modified = True
             self.modifiedChanged.emit(True)
 
+    def _on_bridge_header_footer_changed(self, header_text: str, footer_text: str) -> None:
+        if self._is_closed:
+            return
+        self._page_setup["header_text"] = str(header_text or "")
+        self._page_setup["footer_text"] = str(footer_text or "")
+
     # ------------------------------------------------------------------
     # JavaScript Evaluation Helpers
     # ------------------------------------------------------------------
@@ -867,9 +883,12 @@ class WordDocumentTab(QWidget):
             self.find_status_label.setText("")
             return
         case_sensitive = self.case_checkbox.isChecked()
+        whole_word = self._whole_word_cb.isChecked()
+        use_regex = self._regex_cb.isChecked()
         expr = (
             "window.editorAPI ? window.editorAPI.findNext("
-            f"{json.dumps(query)}, {json.dumps(case_sensitive)}, {json.dumps(forward)}"
+            f"{json.dumps(query)}, {json.dumps(case_sensitive)}, {json.dumps(forward)}, "
+            f"{json.dumps(whole_word)}, {json.dumps(use_regex)}"
             ") : null"
         )
 
@@ -889,9 +908,12 @@ class WordDocumentTab(QWidget):
             return
         replacement = self.replace_input.text()
         case_sensitive = self.case_checkbox.isChecked()
+        whole_word = self._whole_word_cb.isChecked()
+        use_regex = self._regex_cb.isChecked()
         expr = (
             "window.editorAPI ? window.editorAPI.replaceCurrent("
-            f"{json.dumps(query)}, {json.dumps(replacement)}, {json.dumps(case_sensitive)}"
+            f"{json.dumps(query)}, {json.dumps(replacement)}, {json.dumps(case_sensitive)}, "
+            f"{json.dumps(whole_word)}, {json.dumps(use_regex)}"
             ") : null"
         )
 
@@ -911,9 +933,12 @@ class WordDocumentTab(QWidget):
             return
         replacement = self.replace_input.text()
         case_sensitive = self.case_checkbox.isChecked()
+        whole_word = self._whole_word_cb.isChecked()
+        use_regex = self._regex_cb.isChecked()
         expr = (
             "window.editorAPI ? window.editorAPI.replaceAll("
-            f"{json.dumps(query)}, {json.dumps(replacement)}, {json.dumps(case_sensitive)}"
+            f"{json.dumps(query)}, {json.dumps(replacement)}, {json.dumps(case_sensitive)}, "
+            f"{json.dumps(whole_word)}, {json.dumps(use_regex)}"
             ") : null"
         )
 

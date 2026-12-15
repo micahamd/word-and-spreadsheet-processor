@@ -18,6 +18,8 @@ nav{padding:1em 0 1.5em;border-bottom:1px solid #bbc6da;break-after:page}
 nav li{padding:.25em 0} blockquote{margin-left:0;padding-left:1em;border-left:3px solid #8496bb}
 table{border-collapse:collapse;max-width:100%}th,td{padding:.4em;border:1px solid #a5afc2}
 img{max-width:100%;height:auto}pre{white-space:pre-wrap}.break{break-before:page}
+.doc-toc{margin:1em 0;padding:.75em 1em;border:1px solid #bbc6da;border-radius:4px}.doc-toc h2{margin-top:0}
+.footnotes{margin-top:2em;font-size:.9em}
 """
 
 TAGS = dict(paragraph="p", bulletList="ul", orderedList="ol", taskList="ul", listItem="li",
@@ -207,7 +209,7 @@ def publish(payload, path, title, author="", language="en", *, epub=True):
     author = escape(author.strip())
     if not re.fullmatch(r"[a-zA-Z]{2,8}(-[a-zA-Z0-9]{1,8})*", language):
         raise ValueError("Enter a language code such as en, en-GB or fr.")
-    headings, assets = [], {}
+    headings, assets, footnotes_list = [], {}, []
 
     def render(node):
         kind = node.get("type")
@@ -286,6 +288,33 @@ def publish(payload, path, title, author="", language="en", *, epub=True):
             return f"<code>{formula}</code>" if kind == "mathInline" else f"<pre>{formula}</pre>"
         if kind == "crossRef":
             return escape(attrs.get("display") or attrs.get("label") or attrs.get("targetId") or "")
+        if kind == "footnote":
+            raw_id = str(attrs.get("id") or f"n{len(footnotes_list) + 1}")
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "-", raw_id) or f"n{len(footnotes_list) + 1}"
+            num = attrs.get("number")
+            if num in (None, ""):
+                num = len(footnotes_list) + 1
+            note_text = str(attrs.get("text") or "")
+            note_kind = str(attrs.get("kind") or "footnote")
+            footnotes_list.append((safe_id, num, note_text, note_kind))
+            return f'<sup><a href="#fn-{safe_id}" id="fnref-{safe_id}">[{escape(str(num))}]</a></sup>'
+        if kind == "tocBlock":
+            toc_title = escape(str(attrs.get("title") or "Table of Contents").strip() or "Table of Contents")
+            raw_entries = attrs.get("entries") or []
+            entry_items = []
+            for entry in raw_entries:
+                if not isinstance(entry, dict):
+                    continue
+                etext = escape(str(entry.get("text") or "").strip())
+                if not etext:
+                    continue
+                try:
+                    lvl = max(1, min(6, int(entry.get("level") or 1)))
+                except (TypeError, ValueError):
+                    lvl = 1
+                indent_attr = f' style="margin-left:{(lvl - 1) * 1.2:.1f}em"' if lvl > 1 else ""
+                entry_items.append(f'<li data-level="{lvl}"{indent_attr}>{etext}</li>')
+            return f'<div class="doc-toc"><h2>{toc_title}</h2><ol>{"".join(entry_items)}</ol></div>'
         body = "".join(render(child) for child in node.get("content", []))
         if kind == "doc":
             return body
@@ -321,6 +350,13 @@ def publish(payload, path, title, author="", language="en", *, epub=True):
         return f"<{tag}{extra}>{body}</{tag}>"
 
     content = render(payload["doc"])
+    if footnotes_list:
+        fn_items = "".join(
+            f'<li id="fn-{safe_id}" value="{escape(str(num), quote=True)}" data-kind="{escape(note_kind, quote=True)}">'
+            f'{escape(note_text)} <a href="#fnref-{safe_id}" aria-label="Back to reference">↩</a></li>'
+            for safe_id, num, note_text, note_kind in footnotes_list
+        )
+        content += f'<section class="footnotes"><hr/><ol>{fn_items}</ol></section>'
     links = "".join(f'<li><a href="#{anchor}">{label}</a></li>'
                     for anchor, label in headings or [("start", title)])
     byline = f"<p>{author}</p>" if author else ""

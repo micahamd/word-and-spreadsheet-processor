@@ -991,10 +991,15 @@ class WordRibbon(QWidget):
         tedit_menu.addAction("Split Cell", lambda: self.commandTriggered.emit("tableSplitCell", None))
         tedit_menu.addAction("Toggle Header Row", lambda: self.commandTriggered.emit("tableToggleHeaderRow", None))
         tedit_menu.addSeparator()
+        tedit_menu.addAction("Cell Shading…", lambda: self.actionTriggered.emit("table_cell_bg", None))
+        tedit_menu.addAction("Clear Cell Shading", lambda: self.commandTriggered.emit("tableSetCellBg", {"color": ""}))
+        tedit_menu.addSeparator()
         style_sub = tedit_menu.addMenu("Table Style")
         style_sub.setToolTipsVisible(True)
         for _, style_key in _TABLE_STYLES:
             style_sub.addAction(self._table_style_actions[style_key])
+        tedit_menu.addSeparator()
+        tedit_menu.addAction("Delete Table", lambda: self.commandTriggered.emit("deleteTable", None))
         btn_tbl_edit.setMenu(tedit_menu)
 
         self._table_style_btn = self._make_compact_btn(
@@ -1187,6 +1192,42 @@ class WordRibbon(QWidget):
         btn_comment.clicked.connect(lambda: self.actionTriggered.emit("add_comment", None))
 
         grp_refs.body_layout.addLayout(self._make_two_row_stack(btn_xref, btn_comment))
+
+        btn_footnote = self._make_compact_btn(
+            "Footnote",
+            "ordered_list",
+            "Insert Footnote — add a numbered footnote reference at cursor",
+        )
+        btn_footnote.clicked.connect(lambda: self.actionTriggered.emit("insert_footnote", None))
+
+        btn_endnote = self._make_compact_btn(
+            "Endnote",
+            "cross_ref",
+            "Insert Endnote — add a roman-numbered endnote reference at cursor",
+        )
+        btn_endnote.clicked.connect(lambda: self.actionTriggered.emit("insert_endnote", None))
+
+        grp_refs.body_layout.addLayout(self._make_two_row_stack(btn_footnote, btn_endnote))
+
+        btn_toc = self._make_large_btn(
+            "Table of\nContents ▾",
+            "navigator",
+            "Table of Contents — insert an auto-updating Table of Contents or refresh existing entries",
+            popup_mode=QToolButton.ToolButtonPopupMode.InstantPopup,
+        )
+        toc_menu = QMenu(btn_toc)
+        toc_menu.setToolTipsVisible(True)
+        toc_menu.addAction(
+            "Insert Table of Contents",
+            lambda: self.commandTriggered.emit("insertToc", None),
+        )
+        toc_menu.addAction(
+            "Update Table of Contents",
+            lambda: self.commandTriggered.emit("updateToc", None),
+        )
+        btn_toc.setMenu(toc_menu)
+        grp_refs.body_layout.addWidget(btn_toc)
+
         lay.addWidget(grp_refs)
 
         lay.addStretch(1)

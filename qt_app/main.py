@@ -25,6 +25,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -657,6 +658,13 @@ class NoteProcessorWindow(QMainWindow):
         act_find.triggered.connect(lambda: self._handle_action("find_replace", None))
         edit_menu.addAction(act_find)
 
+        act_replace = QAction("&Replace...", self)
+        act_replace.setShortcut(QKeySequence("Ctrl+H"))
+        act_replace.triggered.connect(
+            lambda: self._handle_action("find_replace", {"replace_focus": True})
+        )
+        edit_menu.addAction(act_replace)
+
         act_clear_fmt = QAction("&Clear Formatting", self)
         act_clear_fmt.triggered.connect(lambda: self._handle_command("clearFormatting", None))
         edit_menu.addAction(act_clear_fmt)
@@ -708,6 +716,11 @@ class NoteProcessorWindow(QMainWindow):
         )
         insert_menu.addAction("&Caption...", lambda: self._handle_action("insert_caption", None))
         insert_menu.addAction("Cross-&Reference...", lambda: self._handle_action("insert_cross_ref", None))
+        insert_menu.addAction("&Footnote...", lambda: self._handle_action("insert_footnote", None))
+        insert_menu.addAction("&Endnote...", lambda: self._handle_action("insert_endnote", None))
+        toc_menu = insert_menu.addMenu("Table of &Contents")
+        toc_menu.addAction("Insert Table of Contents", lambda: self._handle_command("insertToc", None))
+        toc_menu.addAction("Update Table of Contents", lambda: self._handle_command("updateToc", None))
         insert_menu.addSeparator()
         insert_menu.addAction(
             "Page &Setup...",
@@ -1226,11 +1239,18 @@ class NoteProcessorWindow(QMainWindow):
         tab.statsUpdated.connect(lambda st, t=tab: self._on_word_stats(t, st))
         tab.trackChangesUpdated.connect(lambda ch, t=tab: self._on_word_track_changes(t, ch))
         tab.commentClicked.connect(lambda cid, t=tab: self._on_word_comment_clicked(t, cid))
+        if hasattr(tab, "dictionaryUpdated"):
+            tab.dictionaryUpdated.connect(self._on_dictionary_updated)
         tab.contextMenuRequested.connect(
             lambda pos, t=tab: self._show_word_context_menu(t, pos)
         )
         if hasattr(tab, "fileUrlsDropped"):
             tab.fileUrlsDropped.connect(self._on_file_urls_dropped)
+
+    def _on_dictionary_updated(self) -> None:
+        for wtab in self._iter_word_tabs():
+            if hasattr(wtab, "recheck_spelling"):
+                wtab.recheck_spelling()
 
     def _on_file_urls_dropped(self, paths: list) -> None:
         active_word = self._current_word_tab()
@@ -2436,14 +2456,18 @@ class NoteProcessorWindow(QMainWindow):
                 self.act_spellcheck.blockSignals(False)
             return
         if action == "find_replace":
+            replace_focus = bool(payload.get("replace_focus")) if isinstance(payload, dict) else False
             sheet = self._current_sheet_tab()
             if sheet is not None:
                 if hasattr(sheet, "show_find_bar"):
-                    sheet.show_find_bar()
+                    try:
+                        sheet.show_find_bar(replace_focus=replace_focus)
+                    except TypeError:
+                        sheet.show_find_bar()
                 return
             doc = self._current_word_tab()
             if doc is not None:
-                doc.show_find_bar()
+                doc.show_find_bar(replace_focus=replace_focus)
             return
 
         # Spreadsheet-specific ribbon actions
@@ -2590,6 +2614,24 @@ class NoteProcessorWindow(QMainWindow):
             self._insert_caption_dialog(doc)
         elif action == "insert_cross_ref":
             self._insert_cross_ref_dialog(doc)
+        elif action == "insert_footnote":
+            text, ok = QInputDialog.getMultiLineText(
+                self,
+                "Insert Footnote",
+                "Footnote text:",
+            )
+            if ok:
+                doc.exec_cmd("insertFootnote", {"text": text.strip()})
+        elif action == "insert_endnote":
+            text, ok = QInputDialog.getMultiLineText(
+                self,
+                "Insert Endnote",
+                "Endnote text:",
+            )
+            if ok:
+                doc.exec_cmd("insertEndnote", {"text": text.strip()})
+        elif action == "table_cell_bg":
+            self._set_table_cell_shading(doc)
         elif action == "ai_suggest_rewrite":
             self._trigger_ai_rewrite_prompt(doc)
 
@@ -2724,6 +2766,11 @@ class NoteProcessorWindow(QMainWindow):
         if hasattr(doc, "insert_caption"):
             doc.insert_caption(label, text)
 
+    def _set_table_cell_shading(self, doc: WordDocumentTab) -> None:
+        color = QColorDialog.getColor(QColor("#fef08a"), self, "Select Cell Shading Color")
+        if color.isValid():
+            doc.exec_cmd("tableSetCellBg", {"color": color.name()})
+
     def _insert_cross_ref_dialog(self, doc: WordDocumentTab) -> None:
         caps = doc.list_captions_sync() if hasattr(doc, "list_captions_sync") else []
         if not caps:
@@ -2807,6 +2854,7 @@ class NoteProcessorWindow(QMainWindow):
             CommandEntry("edit.undo", "Undo", "Edit", "Ctrl+Z", lambda: self._handle_command("undo", None), "revert"),
             CommandEntry("edit.redo", "Redo", "Edit", "Ctrl+Y", lambda: self._handle_command("redo", None), "repeat"),
             CommandEntry("edit.find", "Find & Replace...", "Edit", "Ctrl+F", lambda: self._handle_action("find_replace", None), "search"),
+            CommandEntry("edit.replace", "Replace...", "Edit", "Ctrl+H", lambda: self._handle_action("find_replace", {"replace_focus": True}), "find replace"),
             CommandEntry("edit.copy", "Copy", "Edit", "Ctrl+C", lambda: _trigger_clip(QWebEnginePage.WebAction.Copy), "clipboard"),
             CommandEntry("edit.paste", "Paste", "Edit", "Ctrl+V", lambda: _trigger_clip(QWebEnginePage.WebAction.Paste), "clipboard"),
             CommandEntry("edit.select_all", "Select All", "Edit", "Ctrl+A", lambda: _trigger_clip(QWebEnginePage.WebAction.SelectAll), "selection"),
@@ -2857,6 +2905,10 @@ class NoteProcessorWindow(QMainWindow):
                 CommandEntry("insert.sec_landscape", "Insert Section Break (Landscape)", "Insert", "", lambda: self._handle_action("insert_section_break", "landscape"), "section"),
                 CommandEntry("insert.caption", "Insert Caption...", "Insert", "", lambda: self._handle_action("insert_caption", None), "figure table equation"),
                 CommandEntry("insert.cross_ref", "Insert Cross-Reference...", "Insert", "", lambda: self._handle_action("insert_cross_ref", None), "caption reference link"),
+                CommandEntry("insert.footnote", "Insert Footnote...", "Insert", "", lambda: self._handle_action("insert_footnote", None), "note reference"),
+                CommandEntry("insert.endnote", "Insert Endnote...", "Insert", "", lambda: self._handle_action("insert_endnote", None), "note reference"),
+                CommandEntry("insert.toc", "Insert Table of Contents", "Insert", "", lambda: self._handle_command("insertToc", None), "toc headings outline"),
+                CommandEntry("insert.update_toc", "Update Table of Contents", "Insert", "", lambda: self._handle_command("updateToc", None), "toc refresh"),
                 # Layout
                 CommandEntry("layout.cols_1", "Columns: 1 Column", "Layout", "", lambda: self._handle_action("columns_changed", 1), "single column"),
                 CommandEntry("layout.cols_2", "Columns: 2 Columns", "Layout", "", lambda: self._handle_action("columns_changed", 2), "two columns"),
@@ -3333,8 +3385,7 @@ class NoteProcessorWindow(QMainWindow):
 
             def _add_to_dict(word: str = misspelled) -> None:
                 get_spell_checker().add_to_dictionary(word)
-                if hasattr(doc, "recheck_spelling"):
-                    doc.recheck_spelling()
+                self._on_dictionary_updated()
 
             if sugs:
                 for sug in sugs:
@@ -3558,6 +3609,9 @@ class NoteProcessorWindow(QMainWindow):
             tbl_menu.addAction("Split Cell", lambda: doc.exec_cmd("tableSplitCell"))
             tbl_menu.addAction("Toggle Header Row", lambda: doc.exec_cmd("tableToggleHeaderRow"))
             tbl_menu.addSeparator()
+            tbl_menu.addAction("Cell Shading…", lambda: self._set_table_cell_shading(doc))
+            tbl_menu.addAction("Clear Cell Shading", lambda: doc.exec_cmd("tableSetCellBg", {"color": ""}))
+            tbl_menu.addSeparator()
             style_menu = tbl_menu.addMenu("Table Style")
             style_group = QActionGroup(style_menu)
             style_group.setExclusive(True)
@@ -3570,6 +3624,8 @@ class NoteProcessorWindow(QMainWindow):
                 )
                 style_group.addAction(st_act)
                 style_menu.addAction(st_act)
+            tbl_menu.addSeparator()
+            tbl_menu.addAction("Delete Table", lambda: doc.exec_cmd("deleteTable"))
 
         # Review actions
         menu.addSeparator()

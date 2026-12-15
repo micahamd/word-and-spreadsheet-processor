@@ -20,6 +20,7 @@ import {
   notifyAddDictionaryWord,
   notifyCommentClicked,
   notifyContentChanged,
+  notifyHeaderFooterChanged,
   notifyOutline,
   notifyRulerMarginsChanged,
   notifySelectionState,
@@ -37,6 +38,8 @@ import {
   CustomTableCell,
   CustomTableHeader,
   FontSize,
+  Footnote,
+  FootnoteNumberingExtension,
   MathBlock,
   MathInline,
   PageBreak,
@@ -44,9 +47,13 @@ import {
   ResizableImage,
   SectionBreak,
   ShapeBlock,
+  TocBlock,
+  TocSyncExtension,
+  getNonDeletedText,
   normalizeShapeAttrs,
   setCaptionNumberingLocked,
   setResolvedComments,
+  syncFootnotesPanel,
   syncResolvedCommentDOM,
 } from './extensions';
 import {
@@ -63,6 +70,7 @@ import {
   applySpellcheckResults as applySpellcheckResultsToView,
   closeSpellcheckPopover,
   getSpellcheckAtPos,
+  resetSpellcheckDocumentState,
   setSpellcheckEnabled as setSpellcheckViewEnabled,
 } from './spellcheck';
 import './styles.css';
@@ -94,6 +102,8 @@ interface PageSetup {
   show_page_numbers: boolean;
   columns?: number;
   different_first_page?: boolean;
+  first_page_header?: string;
+  first_page_footer?: string;
   margin_left_in?: number | null;
   margin_right_in?: number | null;
   margin_top_in?: number | null;
@@ -110,6 +120,8 @@ const DEFAULT_PAGE_SETUP: PageSetup = {
   show_page_numbers: true,
   columns: 1,
   different_first_page: false,
+  first_page_header: '',
+  first_page_footer: '',
   margin_left_in: null,
   margin_right_in: null,
   margin_top_in: null,
@@ -224,6 +236,30 @@ function sanitizeProseMirrorNode(node: any): any {
     return copy;
   }
 
+  if (copy.type === 'footnote') {
+    const kind = String(copy.attrs?.kind || '').toLowerCase() === 'endnote' ? 'endnote' : 'footnote';
+    const rawNum = Number(copy.attrs?.number);
+    copy.attrs = {
+      id: String(copy.attrs?.id || ''),
+      number: Number.isFinite(rawNum) && rawNum > 0 ? Math.floor(rawNum) : 1,
+      text: String(copy.attrs?.text || ''),
+      kind,
+    };
+    delete copy.content;
+    return copy;
+  }
+
+  if (copy.type === 'tocBlock') {
+    const rawMax = Number(copy.attrs?.maxLevel);
+    copy.attrs = {
+      title: String(copy.attrs?.title || 'Table of Contents'),
+      maxLevel: Number.isFinite(rawMax) && rawMax >= 1 && rawMax <= 6 ? Math.floor(rawMax) : 3,
+      entries: Array.isArray(copy.attrs?.entries) ? copy.attrs.entries : [],
+    };
+    delete copy.content;
+    return copy;
+  }
+
   if (copy.type === 'table') {
     const tableStyle =
       typeof copy.attrs?.tableStyle === 'string' && copy.attrs.tableStyle.trim()
@@ -305,6 +341,10 @@ const editor = new Editor({
     Caption,
     CrossRef,
     CaptionNumberingExtension,
+    Footnote,
+    FootnoteNumberingExtension,
+    TocBlock,
+    TocSyncExtension,
     MathInline,
     MathBlock,
     CommentMark,
@@ -509,6 +549,8 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
   const rawCols = Number(merged.columns);
   merged.columns = rawCols === 2 || rawCols === 3 ? rawCols : 1;
   merged.different_first_page = Boolean(merged.different_first_page);
+  merged.first_page_header = String(merged.first_page_header ?? '');
+  merged.first_page_footer = String(merged.first_page_footer ?? '');
   merged.margin_left_in =
     typeof merged.margin_left_in === 'number' && Number.isFinite(merged.margin_left_in) && merged.margin_left_in > 0
       ? merged.margin_left_in
@@ -525,6 +567,7 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
     pageSheetEl.setAttribute('data-orientation', merged.orientation);
     pageSheetEl.setAttribute('data-margin', merged.margin);
     pageSheetEl.setAttribute('data-columns', String(merged.columns || 1));
+    pageSheetEl.setAttribute('data-different-first-page', merged.different_first_page ? 'true' : 'false');
     if (merged.margin_left_in !== null && merged.margin_left_in !== undefined) {
       pageSheetEl.style.setProperty('--page-pad-left', `${Math.round(merged.margin_left_in * 96)}px`);
     } else {
@@ -554,15 +597,15 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
 }
 
 function updatePageCountEstimate(): void {
+  const totalPages = Math.max(1, getPageCount());
+  pageSheetEl?.setAttribute('data-single-page', totalPages === 1 ? 'true' : 'false');
   if (!pageNumberIndicatorEl) return;
-  if (!currentPageSetup.show_page_numbers) {
+  if (!currentPageSetup.show_page_numbers || (currentPageSetup.different_first_page && totalPages === 1)) {
     pageNumberIndicatorEl.style.display = 'none';
     return;
   }
   pageNumberIndicatorEl.style.display = '';
-  const totalPages = Math.max(1, getPageCount());
-  const currentPage = Math.min(totalPages, Math.max(1, getCurrentPage(editor.state.selection.from)));
-  pageNumberIndicatorEl.textContent = totalPages > 1 ? `Page ${currentPage} of ${totalPages}` : 'Page 1';
+  pageNumberIndicatorEl.textContent = totalPages > 1 ? `Page ${totalPages} of ${totalPages}` : 'Page 1';
 }
 
 function setZoom(pct: number): number {
@@ -674,13 +717,39 @@ function setTheme(themeObj: string | Record<string, unknown>): void {
   refreshPagination(editor.view);
 }
 
+let headerFooterSyncTimer: number | null = null;
+
+function scheduleHeaderFooterSync(): void {
+  if (headerFooterSyncTimer !== null) {
+    window.clearTimeout(headerFooterSyncTimer);
+  }
+  headerFooterSyncTimer = window.setTimeout(() => {
+    headerFooterSyncTimer = null;
+    notifyHeaderFooterChanged(currentPageSetup.header_text, currentPageSetup.footer_text);
+  }, 150);
+}
+
+function flushHeaderFooterSync(): void {
+  if (headerFooterSyncTimer !== null) {
+    window.clearTimeout(headerFooterSyncTimer);
+    headerFooterSyncTimer = null;
+  }
+  notifyHeaderFooterChanged(currentPageSetup.header_text, currentPageSetup.footer_text);
+}
+
 pageHeaderEl?.addEventListener('input', () => {
   currentPageSetup.header_text = pageHeaderEl.textContent || '';
   if (!suppressDirty) {
     isDirty = true;
     notifyContentChanged();
   }
+  scheduleHeaderFooterSync();
   refreshPagination(editor.view);
+});
+
+pageHeaderEl?.addEventListener('blur', () => {
+  currentPageSetup.header_text = pageHeaderEl.textContent || '';
+  flushHeaderFooterSync();
 });
 
 pageFooterEl?.addEventListener('input', () => {
@@ -689,7 +758,13 @@ pageFooterEl?.addEventListener('input', () => {
     isDirty = true;
     notifyContentChanged();
   }
+  scheduleHeaderFooterSync();
   refreshPagination(editor.view);
+});
+
+pageFooterEl?.addEventListener('blur', () => {
+  currentPageSetup.footer_text = pageFooterEl.textContent || '';
+  flushHeaderFooterSync();
 });
 
 // ---------------------------------------------------------------------------
@@ -701,10 +776,15 @@ function extractOutline(): Array<{ index: number; level: number; text: string; p
   let idx = 0;
   editor.state.doc.descendants((node, pos) => {
     if (node.type.name === 'heading') {
+      const rawText = node.textContent.trim();
+      const cleanText = getNonDeletedText(node).trim();
+      if (rawText && !cleanText) {
+        return true;
+      }
       headings.push({
         index: idx,
         level: Number(node.attrs.level || 1),
-        text: node.textContent.trim() || `(Heading ${node.attrs.level || 1})`,
+        text: cleanText || `(Heading ${node.attrs.level || 1})`,
         pos,
       });
       idx += 1;
@@ -721,15 +801,36 @@ function extractStats(): {
   pages: number;
   currentPage: number;
 } {
-  const fullText = editor.state.doc.textBetween(0, editor.state.doc.content.size, '\n', ' ');
+  let fullText = '';
+  let hasBlock = false;
+  let paragraphs = 0;
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === 'paragraph' || node.type.name === 'heading') {
+      paragraphs += 1;
+    }
+    if (node.isTextblock) {
+      if (hasBlock && fullText.length > 0 && !fullText.endsWith('\n')) {
+        fullText += '\n';
+      }
+      hasBlock = true;
+      return true;
+    }
+    if (node.isText && node.text) {
+      if (!node.marks.some((m) => m.type.name === 'deletion')) {
+        fullText += node.text;
+      }
+      return true;
+    }
+    if (node.isInline && !node.isText) {
+      fullText += ' ';
+      return false;
+    }
+    return true;
+  });
   const trimmed = fullText.trim();
   const words = trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0;
   const chars = fullText.length;
   const charsNoSpaces = fullText.replace(/\s+/g, '').length;
-  let paragraphs = 0;
-  editor.state.doc.descendants((node) => {
-    if (node.type.name === 'paragraph' || node.type.name === 'heading') paragraphs += 1;
-  });
   const pages = Math.max(1, getPageCount());
   const currentPage = Math.min(pages, Math.max(1, getCurrentPage(editor.state.selection.from)));
   return {
@@ -1620,6 +1721,9 @@ function buildSearchIndex(): { fullText: string; chunks: TextChunk[] } {
       return true;
     }
     if (node.isText && node.text) {
+      if (node.marks.some((m) => m.type.name === 'deletion')) {
+        return true;
+      }
       const startOffset = fullText.length;
       fullText += node.text;
       const endOffset = fullText.length;
@@ -1636,7 +1740,12 @@ function buildSearchIndex(): { fullText: string; chunks: TextChunk[] } {
   return { fullText, chunks };
 }
 
-function linearOffsetToDocPos(chunks: TextChunk[], offset: number): number {
+function linearOffsetToDocPos(chunks: TextChunk[], offset: number, isEnd = false): number {
+  for (const c of chunks) {
+    if (isEnd ? offset > c.startOffset && offset <= c.endOffset : offset >= c.startOffset && offset < c.endOffset) {
+      return c.pos + (offset - c.startOffset);
+    }
+  }
   for (const c of chunks) {
     if (offset >= c.startOffset && offset <= c.endOffset) {
       return c.pos + (offset - c.startOffset);
@@ -1659,21 +1768,47 @@ function docPosToLinearOffset(chunks: TextChunk[], docPos: number, totalLength?:
   return chunks.length > 0 ? chunks[chunks.length - 1].endOffset : 0;
 }
 
-function findMatches(query: string, caseSensitive: boolean): Array<{ from: number; to: number; startOffset: number }> {
-  if (!query) return [];
+function buildFindRegExp(
+  query: string,
+  caseSensitive: boolean,
+  wholeWord: boolean,
+  useRegex: boolean,
+  global = true
+): RegExp | null {
+  if (!query) return null;
+  try {
+    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    let pattern = useRegex ? query : escaped;
+    if (wholeWord) {
+      pattern = `\\b(?:${pattern})\\b`;
+    }
+    const flags = `${global ? 'g' : ''}${caseSensitive ? '' : 'i'}`;
+    return new RegExp(pattern, flags);
+  } catch {
+    return null;
+  }
+}
+
+function findMatches(
+  query: string,
+  caseSensitive: boolean,
+  wholeWord = false,
+  useRegex = false
+): Array<{ from: number; to: number; startOffset: number }> {
+  const regex = buildFindRegExp(query, caseSensitive, wholeWord, useRegex, true);
+  if (!regex) return [];
   const { fullText, chunks } = buildSearchIndex();
-  const hay = caseSensitive ? fullText : fullText.toLowerCase();
-  const needle = caseSensitive ? query : query.toLowerCase();
   const results: Array<{ from: number; to: number; startOffset: number }> = [];
 
-  let idx = 0;
-  while (idx <= hay.length - needle.length) {
-    const foundIdx = hay.indexOf(needle, idx);
-    if (foundIdx === -1) break;
-    const from = linearOffsetToDocPos(chunks, foundIdx);
-    const to = linearOffsetToDocPos(chunks, foundIdx + needle.length);
-    results.push({ from, to, startOffset: foundIdx });
-    idx = foundIdx + Math.max(1, needle.length);
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(fullText)) !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex += 1;
+      continue;
+    }
+    const from = linearOffsetToDocPos(chunks, match.index, false);
+    const to = linearOffsetToDocPos(chunks, match.index + match[0].length, true);
+    results.push({ from, to, startOffset: match.index });
   }
   return results;
 }
@@ -1684,8 +1819,14 @@ function scrollSelectionIntoView(from: number, to: number): void {
   editor.commands.focus();
 }
 
-function findNext(query: string, caseSensitive = false, forward = true): { found: boolean; index: number; total: number } {
-  const matches = findMatches(query, caseSensitive);
+function findNext(
+  query: string,
+  caseSensitive = false,
+  forward = true,
+  wholeWord = false,
+  useRegex = false
+): { found: boolean; index: number; total: number } {
+  const matches = findMatches(query, caseSensitive, wholeWord, useRegex);
   if (matches.length === 0) return { found: false, index: -1, total: 0 };
 
   const { fullText, chunks } = buildSearchIndex();
@@ -1715,42 +1856,64 @@ function findNext(query: string, caseSensitive = false, forward = true): { found
 function replaceCurrent(
   query: string,
   replacement: string,
-  caseSensitive = false
+  caseSensitive = false,
+  wholeWord = false,
+  useRegex = false
 ): { replaced: boolean; total: number } {
   if (!query) return { replaced: false, total: 0 };
   const { from, to } = editor.state.selection;
-  const selected = editor.state.doc.textBetween(from, to, '\n', '');
-  const matchesCur = caseSensitive ? selected === query : selected.toLowerCase() === query.toLowerCase();
+  const matches = findMatches(query, caseSensitive, wholeWord, useRegex);
+  const matchesCur = from < to && matches.some((m) => m.from === from && m.to === to);
 
-  if (matchesCur && from < to) {
+  if (matchesCur) {
+    let nextText = replacement;
+    if (useRegex) {
+      const singleRe = buildFindRegExp(query, caseSensitive, wholeWord, true, false);
+      if (singleRe) {
+        const selected = editor.state.doc.textBetween(from, to, '\n', '');
+        nextText = selected.replace(singleRe, replacement);
+      }
+    }
     const tr = editor.state.tr;
     const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
     if (tcEnabled) {
-      applyTrackedTextReplacement(editor, tr, from, to, replacement);
+      applyTrackedTextReplacement(editor, tr, from, to, nextText);
     } else {
-      tr.insertText(replacement, from, to);
+      tr.insertText(nextText, from, to);
     }
     editor.view.dispatch(tr);
-    const after = findNext(query, caseSensitive, true);
+    const after = findNext(query, caseSensitive, true, wholeWord, useRegex);
     return { replaced: true, total: after.total };
   }
 
-  const next = findNext(query, caseSensitive, true);
+  const next = findNext(query, caseSensitive, true, wholeWord, useRegex);
   return { replaced: false, total: next.total };
 }
 
-function replaceAll(query: string, replacement: string, caseSensitive = false): { count: number } {
-  const matches = findMatches(query, caseSensitive);
+function replaceAll(
+  query: string,
+  replacement: string,
+  caseSensitive = false,
+  wholeWord = false,
+  useRegex = false
+): { count: number } {
+  const matches = findMatches(query, caseSensitive, wholeWord, useRegex);
   if (matches.length === 0) return { count: 0 };
 
+  const singleRe = useRegex ? buildFindRegExp(query, caseSensitive, wholeWord, true, false) : null;
   const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
   const tr = editor.state.tr;
   for (let i = matches.length - 1; i >= 0; i -= 1) {
     const m = matches[i];
+    let nextText = replacement;
+    if (singleRe) {
+      const selected = editor.state.doc.textBetween(m.from, m.to, '\n', '');
+      nextText = selected.replace(singleRe, replacement);
+    }
     if (tcEnabled) {
-      applyTrackedTextReplacement(editor, tr, m.from, m.to, replacement);
+      applyTrackedTextReplacement(editor, tr, m.from, m.to, nextText);
     } else {
-      tr.insertText(replacement, m.from, m.to);
+      tr.insertText(nextText, m.from, m.to);
     }
   }
   editor.view.dispatch(tr);
@@ -1964,6 +2127,40 @@ function execCommand(cmd: string, args?: any): boolean {
       const bg = extractArg<string | null>(args, 'color') ?? extractArg<string | null>(args, 'backgroundColor');
       return c.setCellAttribute('backgroundColor', bg || null).run();
     }
+    case 'deleteTable':
+      return c.deleteTable().run();
+    case 'insertFootnote': {
+      const text = typeof args === 'string' ? args : extractArg<string | undefined>(args, 'text');
+      const kind = extractArg<'footnote' | 'endnote' | undefined>(args, 'kind');
+      const id = extractArg<string | undefined>(args, 'id');
+      return c.insertFootnote({
+        ...(typeof text === 'string' ? { text } : {}),
+        ...(kind ? { kind } : {}),
+        ...(id ? { id } : {}),
+      }).run();
+    }
+    case 'insertEndnote': {
+      const text = typeof args === 'string' ? args : extractArg<string | undefined>(args, 'text');
+      const id = extractArg<string | undefined>(args, 'id');
+      return c.insertEndnote({
+        ...(typeof text === 'string' ? { text } : {}),
+        ...(id ? { id } : {}),
+      }).run();
+    }
+    case 'deleteFootnote': {
+      const id = typeof args === 'string' ? args : extractArg<string | undefined>(args, 'id');
+      return c.deleteFootnote(id).run();
+    }
+    case 'insertToc': {
+      const title = extractArg<string | undefined>(args, 'title');
+      const maxLevel = extractArg<number | undefined>(args, 'maxLevel');
+      return c.insertToc({
+        ...(typeof title === 'string' ? { title } : {}),
+        ...(maxLevel !== undefined ? { maxLevel: Number(maxLevel) } : {}),
+      }).run();
+    }
+    case 'updateToc':
+      return c.updateToc().run();
     case 'setPageBreak':
       return c.setPageBreak().run();
     case 'setSectionBreak': {
@@ -2021,6 +2218,8 @@ const editorAPI = {
       setResolvedComments(resolvedIds);
       setCaptionNumberingLocked(Boolean(data && data.lockCaptionNumbering));
       editor.commands.setContent(cleanDoc, false);
+      resetSpellcheckDocumentState(editor.view);
+      syncFootnotesPanel(editor.view);
       syncResolvedCommentDOM();
       refreshPagination(editor.view);
       isDirty = false;

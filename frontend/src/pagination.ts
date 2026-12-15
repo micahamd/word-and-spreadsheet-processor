@@ -309,34 +309,53 @@ function measureAndUpdate(view: EditorView): void {
     }
 
     if (currentViewMode === 'print') {
-      if (acc > 0 && acc + blockH > bodyHeight) {
-        const fillerPx = Math.max(0, bodyHeight - acc);
-        const showBreakPageNum = showPageNumbers && !(diffFirstPage && pageNum === 1);
-        breaks.push({
-          pos: offset,
-          endingPage: pageNum,
-          startingPage: pageNum + 1,
-          fillerPx,
-          headerText,
-          footerText: diffFirstPage && pageNum === 1 ? '' : footerText,
-          showPageNumbers: showBreakPageNum,
-        });
+      const effectiveBodyHeight = bodyHeight * Math.max(1, activeColumns);
+      if (acc > 0 && acc + blockH > effectiveBodyHeight) {
+        if (activeColumns === 1) {
+          const fillerPx = Math.max(0, effectiveBodyHeight - acc);
+          const showBreakPageNum = showPageNumbers && !(diffFirstPage && pageNum === 1);
+          breaks.push({
+            pos: offset,
+            endingPage: pageNum,
+            startingPage: pageNum + 1,
+            fillerPx,
+            headerText,
+            footerText: diffFirstPage && pageNum === 1 ? '' : footerText,
+            showPageNumbers: showBreakPageNum,
+          });
+        }
         pageRanges.push({ page: pageNum, from: currentPageStart, to: offset });
         pageNum += 1;
         currentPageStart = offset;
-        if (blockH > bodyHeight) {
-          const extra = Math.ceil(blockH / bodyHeight) - 1;
-          pageNum += extra;
-          acc = blockH - extra * bodyHeight;
+        if (blockH > effectiveBodyHeight) {
+          const extra = Math.ceil(blockH / effectiveBodyHeight) - 1;
+          for (let e = 0; e < extra; e += 1) {
+            const fracStart = Math.max(
+              currentPageStart,
+              offset + Math.min(node.nodeSize, Math.round((node.nodeSize * (e + 1)) / (extra + 1)))
+            );
+            pageRanges.push({ page: pageNum, from: currentPageStart, to: fracStart });
+            pageNum += 1;
+            currentPageStart = fracStart;
+          }
+          acc = blockH - extra * effectiveBodyHeight;
         } else {
           acc = blockH;
         }
       } else {
         acc += blockH;
-        if (acc > bodyHeight) {
-          const extra = Math.ceil(acc / bodyHeight) - 1;
-          pageNum += extra;
-          acc -= extra * bodyHeight;
+        if (acc > effectiveBodyHeight) {
+          const extra = Math.ceil(acc / effectiveBodyHeight) - 1;
+          for (let e = 0; e < extra; e += 1) {
+            const fracStart = Math.max(
+              currentPageStart,
+              offset + Math.min(node.nodeSize, Math.round((node.nodeSize * (e + 1)) / (extra + 1)))
+            );
+            pageRanges.push({ page: pageNum, from: currentPageStart, to: fracStart });
+            pageNum += 1;
+            currentPageStart = fracStart;
+          }
+          acc -= extra * effectiveBodyHeight;
         }
       }
     }

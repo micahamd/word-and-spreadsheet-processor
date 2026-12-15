@@ -691,22 +691,37 @@ def _parse_page_setup(
     elif sect_pr is not None:
         setup['columns'] = _extract_sectpr_columns(sect_pr)
 
-    header_parts: List[str] = []
-    footer_parts: List[str] = []
-    if sect_pr is not None:
-        for ref_tag, bucket in ((_wtag('headerReference'), header_parts), (_wtag('footerReference'), footer_parts)):
-            for ref in sect_pr.findall(ref_tag):
-                rid = ref.get(f'{{{R_NS}}}id')
-                if rid and rid in rels:
-                    target = rels[rid]['target'].lstrip('/')
-                    if not target.startswith('word/'):
-                        target = posixpath.normpath(posixpath.join('word', target))
-                    if target in names:
-                        bucket.append(target)
+    def _classify_hf_refs(ref_local: str) -> Tuple[List[str], List[str], bool]:
+        default_parts: List[str] = []
+        first_parts: List[str] = []
+        saw_ref = False
+        if sect_pr is None:
+            return default_parts, first_parts, saw_ref
+        for ref in sect_pr.findall(_wtag(ref_local)):
+            saw_ref = True
+            rid = ref.get(f'{{{R_NS}}}id')
+            if not rid or rid not in rels:
+                continue
+            target = rels[rid]['target'].lstrip('/')
+            if not target.startswith('word/'):
+                target = posixpath.normpath(posixpath.join('word', target))
+            if target not in names:
+                continue
+            rtype = (ref.get(_wtag('type')) or 'default').strip().lower()
+            if rtype == 'first':
+                first_parts.append(target)
+            elif rtype == 'default':
+                default_parts.append(target)
+            elif not default_parts:
+                default_parts.append(target)
+        return default_parts, first_parts, saw_ref
 
-    if not header_parts:
+    header_parts, first_header_parts, saw_hdr_ref = _classify_hf_refs('headerReference')
+    footer_parts, first_footer_parts, saw_ftr_ref = _classify_hf_refs('footerReference')
+
+    if not saw_hdr_ref:
         header_parts = sorted(n for n in names if re.fullmatch(r'word/header\d*\.xml', n))
-    if not footer_parts:
+    if not saw_ftr_ref:
         footer_parts = sorted(n for n in names if re.fullmatch(r'word/footer\d*\.xml', n))
 
     saw_page_field = False
@@ -724,8 +739,60 @@ def _parse_page_setup(
         if txt and not setup['footer_text']:
             setup['footer_text'] = txt
 
+    for fhp in first_header_parts:
+        txt, has_pg = _extract_hf_text_and_page_flag(zf.read(fhp), parser)
+        if has_pg:
+            saw_page_field = True
+        if txt and not setup.get('first_page_header'):
+            setup['first_page_header'] = txt
+
+    for ffp in first_footer_parts:
+        txt, has_pg = _extract_hf_text_and_page_flag(zf.read(ffp), parser)
+        if has_pg:
+            saw_page_field = True
+        if txt and not setup.get('first_page_footer'):
+            setup['first_page_footer'] = txt
+
     setup['show_page_numbers'] = saw_page_field
     return setup
+
+
+def _parse_notes_xml(
+    zf: zipfile.ZipFile,
+    names: set,
+    parser: etree.XMLParser,
+    part_path: str,
+    item_tag: str,
+) -> Dict[str, str]:
+    """Parse ``word/footnotes.xml`` or ``word/endnotes.xml`` into ``{id: plain_text}``."""
+    notes: Dict[str, str] = {}
+    if part_path not in names:
+        return notes
+    try:
+        root = etree.fromstring(zf.read(part_path), parser)
+    except Exception:
+        return notes
+
+    for el in root.findall(_wtag(item_tag)):
+        nid = el.get(_wtag('id'))
+        if nid is None:
+            continue
+        ntype = (el.get(_wtag('type')) or '').strip().lower()
+        if ntype in ('separator', 'continuationseparator'):
+            continue
+        if nid in ('-1', '0') and ntype:
+            continue
+        para_texts: List[str] = []
+        for p_el in el.findall(f'.//{_wtag("p")}'):
+            txt = ''.join(t.text or '' for t in p_el.iter(_wtag('t')))
+            if txt.strip():
+                para_texts.append(txt.strip())
+        if not para_texts:
+            raw_txt = ''.join(t.text or '' for t in el.iter(_wtag('t'))).strip()
+            notes[nid] = raw_txt
+        else:
+            notes[nid] = '\n'.join(para_texts)
+    return notes
 
 
 def _resolve_zip_image_data_uri(
@@ -1221,6 +1288,7 @@ def _parse_paragraph_segments(
     active_comments: List[str],
     para_align: Optional[str],
     seq_infos_out: Optional[List[Tuple[str, Optional[int]]]] = None,
+    notes_ctx: Optional[dict] = None,
 ) -> List[List[dict]]:
     """Parse a <w:p> into one or more inline node lists (splitting on page breaks)."""
     segments: List[List[dict]] = [[]]
@@ -1245,6 +1313,10 @@ def _parse_paragraph_segments(
 
     def _walk_run(r_el: etree._Element, extra_marks: List[dict]):
         base_marks = _extract_run_marks(r_el) + extra_marks
+        has_note_ref = (
+            r_el.find(_wtag('footnoteReference')) is not None
+            or r_el.find(_wtag('endnoteReference')) is not None
+        )
         for child in r_el:
             tag = child.tag
             if tag == _wtag('fldChar'):
@@ -1291,7 +1363,47 @@ def _parse_paragraph_segments(
                 continue
             if field_stack and not field_stack[-1]['in_result']:
                 continue
+            if tag == _wtag('footnoteReference'):
+                nid = child.get(_wtag('id')) or ''
+                if notes_ctx is not None:
+                    notes_ctx['fn_seq'][0] += 1
+                    seq = notes_ctx['fn_seq'][0]
+                    note_text = notes_ctx['footnotes'].get(nid, '')
+                else:
+                    seq = _safe_int(nid, 1) or 1
+                    note_text = ''
+                _emit_inline({
+                    'type': 'footnote',
+                    'attrs': {
+                        'id': f'fn-{nid}',
+                        'number': seq,
+                        'text': note_text,
+                        'kind': 'footnote',
+                    },
+                })
+                continue
+            if tag == _wtag('endnoteReference'):
+                nid = child.get(_wtag('id')) or ''
+                if notes_ctx is not None:
+                    notes_ctx['en_seq'][0] += 1
+                    seq = notes_ctx['en_seq'][0]
+                    note_text = notes_ctx['endnotes'].get(nid, '')
+                else:
+                    seq = _safe_int(nid, 1) or 1
+                    note_text = ''
+                _emit_inline({
+                    'type': 'footnote',
+                    'attrs': {
+                        'id': f'en-{nid}',
+                        'number': seq,
+                        'text': note_text,
+                        'kind': 'endnote',
+                    },
+                })
+                continue
             if tag in (_wtag('t'), _wtag('delText')):
+                if has_note_ref and (child.text or '').strip().isdigit():
+                    continue
                 _emit_text(child.text or '', base_marks)
             elif tag == _wtag('tab'):
                 _emit_text('\t', base_marks)
@@ -1789,7 +1901,15 @@ def _parse_table_element(
     cid_to_thread: Dict[str, str],
     active_comments: List[str],
     style_num_prs: Optional[Dict[str, Tuple[str, int]]] = None,
+    notes_ctx: Optional[dict] = None,
 ) -> dict:
+    grid_widths_px: List[int] = []
+    tbl_grid = tbl_el.find(_wtag('tblGrid'))
+    if tbl_grid is not None:
+        for gc in tbl_grid.findall(_wtag('gridCol')):
+            w_tw = _safe_int(gc.get(_wtag('w')))
+            grid_widths_px.append(max(16, int(round(w_tw / 15.0))) if (w_tw and w_tw > 0) else 0)
+
     tr_els = tbl_el.findall(_wtag('tr'))
     # First pass: inspect cell coordinates and vMerge spans
     row_grid_cells: List[List[dict]] = []
@@ -1807,6 +1927,8 @@ def _parse_table_element(
             colspan = 1
             vmerge_val: Optional[str] = None
             bg_color: Optional[str] = None
+            tc_w_px: Optional[int] = None
+            cell_borders: Optional[Dict[str, Dict[str, Any]]] = None
 
             if tc_pr is not None:
                 gs = tc_pr.find(_wtag('gridSpan'))
@@ -1820,6 +1942,49 @@ def _parse_table_element(
                     fill = (shd.get(_wtag('fill')) or '').strip()
                     if fill and fill.lower() not in ('auto', 'clear'):
                         bg_color = _normalize_hex(fill)
+                tc_w = tc_pr.find(_wtag('tcW'))
+                if tc_w is not None:
+                    tc_w_type = (tc_w.get(_wtag('type')) or 'dxa').strip().lower()
+                    if tc_w_type in ('', 'dxa'):
+                        w_tw = _safe_int(tc_w.get(_wtag('w')))
+                        if w_tw and w_tw > 0:
+                            tc_w_px = max(16, int(round(w_tw / 15.0)))
+                tc_bdr = tc_pr.find(_wtag('tcBorders'))
+                if tc_bdr is not None:
+                    parsed_bdr: Dict[str, Dict[str, Any]] = {}
+                    for edge in ('top', 'bottom', 'left', 'right'):
+                        e_el = tc_bdr.find(_wtag(edge))
+                        if e_el is None:
+                            continue
+                        ed: Dict[str, Any] = {}
+                        b_val = (e_el.get(_wtag('val')) or '').strip()
+                        b_sz = _safe_int(e_el.get(_wtag('sz')))
+                        b_col = (e_el.get(_wtag('color')) or '').strip()
+                        if b_val:
+                            ed['val'] = b_val
+                        if b_sz is not None:
+                            ed['sz'] = b_sz
+                        if b_col:
+                            ed['color'] = b_col
+                        if ed:
+                            parsed_bdr[edge] = ed
+                    if parsed_bdr:
+                        cell_borders = parsed_bdr
+
+            colwidth: Optional[List[int]] = None
+            grid_slice = grid_widths_px[col_idx:col_idx + colspan]
+            if colspan == 1:
+                if tc_w_px:
+                    colwidth = [tc_w_px]
+                elif len(grid_slice) == 1 and grid_slice[0] > 0:
+                    colwidth = [grid_slice[0]]
+            else:
+                if len(grid_slice) == colspan and all(w > 0 for w in grid_slice):
+                    colwidth = list(grid_slice)
+                elif tc_w_px:
+                    base = max(16, tc_w_px // colspan)
+                    rem = max(0, tc_w_px - base * colspan)
+                    colwidth = [base + (1 if i < rem else 0) for i in range(colspan)]
 
             cell_desc = {
                 'r_idx': r_idx,
@@ -1830,6 +1995,8 @@ def _parse_table_element(
                 'is_continue': (vmerge_val is not None and vmerge_val != 'restart'),
                 'is_header': is_header_row,
                 'bg': bg_color,
+                'colwidth': colwidth,
+                'cell_borders': cell_borders,
                 'tc': tc,
             }
             coord_map[(r_idx, col_idx)] = cell_desc
@@ -1870,6 +2037,7 @@ def _parse_table_element(
                 cid_to_thread,
                 active_comments,
                 style_num_prs=style_num_prs,
+                notes_ctx=notes_ctx,
             )
             if not cell_blocks:
                 cell_blocks = [{'type': 'paragraph'}]
@@ -1880,6 +2048,10 @@ def _parse_table_element(
                 cell_attrs['rowspan'] = cell_desc['rowspan']
             if cell_desc['bg']:
                 cell_attrs['backgroundColor'] = cell_desc['bg']
+            if cell_desc.get('colwidth'):
+                cell_attrs['colwidth'] = cell_desc['colwidth']
+            if cell_desc.get('cell_borders'):
+                cell_attrs['cellBorders'] = cell_desc['cell_borders']
 
             pm_cell: Dict[str, Any] = {
                 'type': 'tableHeader' if cell_desc['is_header'] else 'tableCell',
@@ -1986,11 +2158,151 @@ def _parse_table_element(
     return {'type': 'table', 'attrs': {'tableStyle': inferred_style}, 'content': pm_rows}
 
 
+def _is_toc_sdt(sdt_el: etree._Element) -> bool:
+    """Return True if a <w:sdt> represents a Table of Contents block."""
+    sdt_pr = sdt_el.find(_wtag('sdtPr'))
+    if sdt_pr is not None:
+        for gal in sdt_pr.findall(f'.//{_wtag("docPartGallery")}'):
+            if (gal.get(_wtag('val')) or '').strip().lower() == 'table of contents':
+                return True
+    sdt_content = sdt_el.find(_wtag('sdtContent'))
+    search_root = sdt_content if sdt_content is not None else sdt_el
+    for instr in search_root.findall(f'.//{_wtag("instrText")}'):
+        if re.search(r'(?:^|\s)TOC(?:\s|$)', instr.text or '', re.IGNORECASE):
+            return True
+    for flds in search_root.findall(f'.//{_wtag("fldSimple")}'):
+        if re.search(r'(?:^|\s)TOC(?:\s|$)', flds.get(_wtag('instr')) or '', re.IGNORECASE):
+            return True
+    return False
+
+
+def _parse_toc_sdt(sdt_el: etree._Element, styles: Dict[str, str]) -> dict:
+    """Parse a Table of Contents <w:sdt> element into a ProseMirror ``tocBlock`` node."""
+    sdt_content = sdt_el.find(_wtag('sdtContent'))
+    container = sdt_content if sdt_content is not None else sdt_el
+
+    title = 'Table of Contents'
+    max_level = 3
+    entries: List[dict] = []
+
+    for instr in container.findall(f'.//{_wtag("instrText")}'):
+        m_lvl = re.search(r'\\o\s*["\']?\d+-(\d+)["\']?', instr.text or '')
+        if m_lvl:
+            max_level = max(1, min(6, int(m_lvl.group(1))))
+    for flds in container.findall(f'.//{_wtag("fldSimple")}'):
+        m_lvl = re.search(r'\\o\s*["\']?\d+-(\d+)["\']?', flds.get(_wtag('instr')) or '')
+        if m_lvl:
+            max_level = max(1, min(6, int(m_lvl.group(1))))
+
+    in_toc_field = False
+    in_toc_result = False
+    toc_instr_buf = ''
+    saw_title = False
+
+    for p_el in container.findall(f'.//{_wtag("p")}'):
+        ppr = p_el.find(_wtag('pPr'))
+        style_id = None
+        left_tw = 0
+        if ppr is not None:
+            ps = ppr.find(_wtag('pStyle'))
+            if ps is not None:
+                style_id = ps.get(_wtag('val'))
+            ind = ppr.find(_wtag('ind'))
+            if ind is not None:
+                left_tw = _safe_int(ind.get(_wtag('left')) or ind.get(_wtag('start')), 0) or 0
+        style_name = (styles.get(style_id or '', style_id or '') or '').strip().lower()
+
+        toc_lvl_match = re.match(r'^toc\s*([1-9])$', style_name)
+        is_toc_heading = style_name in ('toc heading', 'tocheading')
+
+        nested_stack: List[Dict[str, Any]] = []
+        text_parts: List[str] = []
+        p_had_toc_result = in_toc_result
+
+        for el in p_el.iter():
+            tag = el.tag
+            if tag == _wtag('fldChar'):
+                ftype = (el.get(_wtag('fldCharType')) or '').lower()
+                if ftype == 'begin':
+                    if not in_toc_field:
+                        in_toc_field = True
+                        in_toc_result = False
+                        toc_instr_buf = ''
+                    else:
+                        nested_stack.append({'instr': '', 'in_result': False, 'skip_result': False})
+                elif ftype == 'separate':
+                    if nested_stack:
+                        top = nested_stack[-1]
+                        top['in_result'] = True
+                        if re.match(r'^\s*PAGEREF\b', top['instr'], re.IGNORECASE):
+                            top['skip_result'] = True
+                    elif in_toc_field:
+                        in_toc_result = True
+                        p_had_toc_result = True
+                        m_lvl = re.search(r'\\o\s*["\']?\d+-(\d+)["\']?', toc_instr_buf)
+                        if m_lvl:
+                            max_level = max(1, min(6, int(m_lvl.group(1))))
+                elif ftype == 'end':
+                    if nested_stack:
+                        nested_stack.pop()
+                    elif in_toc_field:
+                        in_toc_field = False
+                        in_toc_result = False
+                        toc_instr_buf = ''
+            elif tag == _wtag('instrText'):
+                txt = el.text or ''
+                if nested_stack and not nested_stack[-1]['in_result']:
+                    nested_stack[-1]['instr'] += txt
+                elif in_toc_field and not in_toc_result:
+                    toc_instr_buf += txt
+            elif tag == _wtag('t'):
+                if nested_stack:
+                    if nested_stack[-1]['in_result'] and not nested_stack[-1]['skip_result']:
+                        text_parts.append(el.text or '')
+                elif not in_toc_field or in_toc_result:
+                    text_parts.append(el.text or '')
+            elif tag == _wtag('tab'):
+                if not nested_stack and (not in_toc_field or in_toc_result):
+                    text_parts.append('\t')
+
+        raw_line = ''.join(text_parts)
+        if '\t' in raw_line:
+            raw_line = re.sub(r'\t+\d*\s*$', '', raw_line)
+        line_text = ' '.join(raw_line.split()).strip()
+        if not line_text:
+            continue
+
+        if is_toc_heading or (not p_had_toc_result and not toc_lvl_match and not saw_title and not entries):
+            title = line_text
+            saw_title = True
+            continue
+
+        if toc_lvl_match:
+            lvl = max(1, min(6, int(toc_lvl_match.group(1))))
+        elif left_tw > 0:
+            lvl = max(1, min(6, (left_tw // 240) + 1))
+        else:
+            lvl = 1
+        entries.append({'level': lvl, 'text': line_text, 'pos': 0})
+
+    return {
+        'type': 'tocBlock',
+        'attrs': {
+            'title': title,
+            'maxLevel': max_level,
+            'entries': entries,
+        },
+    }
+
+
 def _iter_block_children(container: etree._Element):
-    """Yield direct block-level elements, recursively unwrapping <w:sdt><w:sdtContent>."""
+    """Yield direct block-level elements, recursively unwrapping non-TOC <w:sdt><w:sdtContent>."""
     for child in container:
         tag = child.tag
         if tag == _wtag('sdt'):
+            if _is_toc_sdt(child):
+                yield child
+                continue
             sdt_content = child.find(_wtag('sdtContent'))
             if sdt_content is not None:
                 yield from _iter_block_children(sdt_content)
@@ -2012,6 +2324,7 @@ def _parse_block_children(
     section_orients: Optional[List[Optional[str]]] = None,
     style_num_prs: Optional[Dict[str, Tuple[str, int]]] = None,
     section_cols: Optional[List[int]] = None,
+    notes_ctx: Optional[dict] = None,
 ) -> List[dict]:
     blocks: List[dict] = []
     # Stack of active nested lists: [(list_type, ilvl, list_node)]
@@ -2100,6 +2413,14 @@ def _parse_block_children(
             pending_bookmarks.clear()
             continue
 
+        if tag == _wtag('sdt'):
+            pending_bookmarks.clear()
+            _flush_lists()
+            _flush_bq()
+            _flush_code()
+            blocks.append(_parse_toc_sdt(child, styles))
+            continue
+
         if tag == _wtag('tbl'):
             pending_bookmarks.clear()
             _flush_lists()
@@ -2109,6 +2430,7 @@ def _parse_block_children(
                 _parse_table_element(
                     child, zf, names, rels, numbering, styles, cid_to_thread, active_comments,
                     style_num_prs=style_num_prs,
+                    notes_ctx=notes_ctx,
                 )
             )
             continue
@@ -2142,6 +2464,7 @@ def _parse_block_children(
             active_comments,
             para_attrs.get('textAlign'),
             seq_infos_out=seq_infos,
+            notes_ctx=notes_ctx,
         )
 
         # Check if this paragraph is a list item
@@ -2277,6 +2600,15 @@ def docx_to_prosemirror(docx_path: str) -> dict:
         section_orients = _collect_body_sect_orients(body)
         section_cols = _collect_body_sect_cols(body)
 
+        footnotes_map = _parse_notes_xml(zf, names, parser, 'word/footnotes.xml', 'footnote')
+        endnotes_map = _parse_notes_xml(zf, names, parser, 'word/endnotes.xml', 'endnote')
+        notes_ctx = {
+            'footnotes': footnotes_map,
+            'endnotes': endnotes_map,
+            'fn_seq': [0],
+            'en_seq': [0],
+        }
+
         active_comments: List[str] = []
         blocks: List[dict] = []
         if body is not None:
@@ -2285,6 +2617,7 @@ def docx_to_prosemirror(docx_path: str) -> dict:
                 section_orients=section_orients,
                 style_num_prs=style_num_prs,
                 section_cols=section_cols,
+                notes_ctx=notes_ctx,
             )
 
     if not blocks:
@@ -2301,13 +2634,14 @@ def docx_to_prosemirror(docx_path: str) -> dict:
 # ProseMirror -> DOCX Helpers
 # ---------------------------------------------------------------------------
 
-def _configure_docx_section(
-    section,
+def _apply_page_setup_to_sectpr(
+    sect_pr,
     page_setup: dict,
     orientation_override: Optional[str] = None,
     columns_override: Optional[int] = None,
     apply_title_pg: bool = False,
-):
+) -> float:
+    """Apply ``page_setup`` geometry, margins, columns, and titlePg to a ``CT_SectPr`` element."""
     ps_raw = str(page_setup.get('page_size') or 'Letter').strip().lower()
     ps_name = _PAGE_SIZE_CANON.get(ps_raw, 'Letter')
     w_in, h_in = PAGE_DIMENSIONS.get(ps_name, (8.5, 11.0))
@@ -2323,25 +2657,26 @@ def _configure_docx_section(
             return m_in
 
     left_in, right_in = margin('left'), margin('right')
+    top_in, bottom_in = margin('top'), margin('bottom')
 
     raw_ori = orientation_override or page_setup.get('orientation') or 'portrait'
     orient = 'landscape' if str(raw_ori).strip().lower() == 'landscape' else 'portrait'
 
     if orient == 'landscape':
-        section.orientation = WD_ORIENT.LANDSCAPE
+        sect_pr.orientation = WD_ORIENT.LANDSCAPE
         eff_w, eff_h = max(w_in, h_in), min(w_in, h_in)
     else:
-        section.orientation = WD_ORIENT.PORTRAIT
+        sect_pr.orientation = WD_ORIENT.PORTRAIT
         eff_w, eff_h = min(w_in, h_in), max(w_in, h_in)
 
-    section.page_width = Inches(eff_w)
-    section.page_height = Inches(eff_h)
-    section.header_distance = Inches(min(0.3, margin('top') * 0.35))
-    section.footer_distance = Inches(min(0.3, margin('bottom') * 0.35))
-    section.top_margin = Inches(margin('top'))
-    section.bottom_margin = Inches(margin('bottom'))
-    section.left_margin = Inches(left_in)
-    section.right_margin = Inches(right_in)
+    sect_pr.page_width = Inches(eff_w)
+    sect_pr.page_height = Inches(eff_h)
+    sect_pr.header = Inches(min(0.3, top_in * 0.35))
+    sect_pr.footer = Inches(min(0.3, bottom_in * 0.35))
+    sect_pr.top_margin = Inches(top_in)
+    sect_pr.bottom_margin = Inches(bottom_in)
+    sect_pr.left_margin = Inches(left_in)
+    sect_pr.right_margin = Inches(right_in)
 
     raw_cols = columns_override if columns_override is not None else page_setup.get('columns')
     try:
@@ -2349,7 +2684,6 @@ def _configure_docx_section(
     except (TypeError, ValueError):
         cols = 1
 
-    sect_pr = section._sectPr
     for existing in sect_pr.findall(qn('w:cols')):
         sect_pr.remove(existing)
     if cols > 1:
@@ -2367,11 +2701,27 @@ def _configure_docx_section(
             sect_pr.append(cols_el)
 
     if apply_title_pg:
-        section.different_first_page_header_footer = bool(page_setup.get('different_first_page', False))
+        sect_pr.titlePg_val = bool(page_setup.get('different_first_page', False))
     else:
-        section.different_first_page_header_footer = False
+        sect_pr.titlePg_val = False
 
     return max(1.0, eff_w - left_in - right_in)
+
+
+def _configure_docx_section(
+    section,
+    page_setup: dict,
+    orientation_override: Optional[str] = None,
+    columns_override: Optional[int] = None,
+    apply_title_pg: bool = False,
+):
+    return _apply_page_setup_to_sectpr(
+        section._sectPr,
+        page_setup,
+        orientation_override=orientation_override,
+        columns_override=columns_override,
+        apply_title_pg=apply_title_pg,
+    )
 
 
 def _append_ooxml_field(
@@ -2435,6 +2785,18 @@ def _apply_header_footer(section, page_setup: dict):
             _append_ooxml_field(fp, 'PAGE')
             fp.add_run(' of ')
             _append_ooxml_field(fp, 'NUMPAGES')
+
+    if page_setup.get('different_first_page'):
+        fp_header = str(page_setup.get('first_page_header') or '').strip()
+        fp_footer = str(page_setup.get('first_page_footer') or '').strip()
+        if fp_header:
+            fhp = section.first_page_header.paragraphs[0]
+            fhp.text = fp_header
+            fhp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        if fp_footer:
+            ffp = section.first_page_footer.paragraphs[0]
+            ffp.text = fp_footer
+            ffp.alignment = WD_ALIGN_PARAGRAPH.LEFT
 
 
 def _parse_rgb_color(hex_str: Optional[str]):
@@ -2673,18 +3035,27 @@ def _append_hyperlink_run(
     text: str,
     st: Dict[str, Any],
     defaults: Optional[Dict[str, Any]] = None,
+    existing_href_to_rid: Optional[Dict[str, str]] = None,
+    tc_tag: Optional[str] = None,
+    tc_attrs: Optional[dict] = None,
+    tc_counter: Optional[List[int]] = None,
 ):
     hl = OxmlElement('w:hyperlink')
     if href.startswith('#'):
         hl.set(qn('w:anchor'), href[1:])
+    elif existing_href_to_rid and href in existing_href_to_rid:
+        hl.set(qn('r:id'), existing_href_to_rid[href])
     else:
         try:
             r_id = paragraph.part.relate_to(href, RT.HYPERLINK, is_external=True)
             hl.set(qn('r:id'), r_id)
         except Exception:
-            run = paragraph.add_run(f'{text} ({href})')
-            _apply_style_to_run(run, st, defaults=defaults)
-            run.underline = True
+            if tc_tag and tc_attrs is not None and tc_counter is not None:
+                _append_tracked_change_run(paragraph, tc_tag, text, tc_attrs, st, tc_counter, defaults)
+            else:
+                run = paragraph.add_run(f'{text} ({href})')
+                _apply_style_to_run(run, st, defaults=defaults)
+                run.underline = True
             return
 
     hl_st = dict(st)
@@ -2696,12 +3067,25 @@ def _append_hyperlink_run(
     rpr = _build_ooxml_rpr(hl_st, defaults=defaults)
     if rpr is not None:
         r_el.append(rpr)
-    t_el = OxmlElement('w:t')
+    text_tag = 'w:delText' if tc_tag == 'del' else 'w:t'
+    t_el = OxmlElement(text_tag)
     if text != text.strip():
         t_el.set(qn('xml:space'), 'preserve')
     t_el.text = text
     r_el.append(t_el)
-    hl.append(r_el)
+
+    if tc_tag and tc_attrs is not None and tc_counter is not None:
+        wrapper = OxmlElement(f'w:{tc_tag}')
+        cid = tc_counter[0]
+        tc_counter[0] += 1
+        wrapper.set(qn('w:id'), str(cid))
+        wrapper.set(qn('w:author'), str(tc_attrs.get('author') or 'Reviewer'))
+        if tc_attrs.get('date'):
+            wrapper.set(qn('w:date'), str(tc_attrs['date']))
+        wrapper.append(r_el)
+        hl.append(wrapper)
+    else:
+        hl.append(r_el)
     paragraph._p.append(hl)
 
 
@@ -2904,6 +3288,8 @@ def _render_inline_nodes(
     tc_counter: List[int],
     max_width_in: float,
     defaults: Optional[Dict[str, Any]] = None,
+    notes_ctx: Optional[dict] = None,
+    existing_href_to_rid: Optional[Dict[str, str]] = None,
 ):
     def _sync_comments(target_ids: List[str]):
         if comment_ctx is None:
@@ -2934,11 +3320,28 @@ def _render_inline_nodes(
                 continue
             _sync_comments(st['comments'])
             if st['deletion'] is not None:
-                _append_tracked_change_run(paragraph, 'del', txt, st['deletion'], st, tc_counter, defaults)
+                if st['href']:
+                    _append_hyperlink_run(
+                        paragraph, st['href'], txt, st, defaults,
+                        existing_href_to_rid=existing_href_to_rid,
+                        tc_tag='del', tc_attrs=st['deletion'], tc_counter=tc_counter,
+                    )
+                else:
+                    _append_tracked_change_run(paragraph, 'del', txt, st['deletion'], st, tc_counter, defaults)
             elif st['insertion'] is not None:
-                _append_tracked_change_run(paragraph, 'ins', txt, st['insertion'], st, tc_counter, defaults)
+                if st['href']:
+                    _append_hyperlink_run(
+                        paragraph, st['href'], txt, st, defaults,
+                        existing_href_to_rid=existing_href_to_rid,
+                        tc_tag='ins', tc_attrs=st['insertion'], tc_counter=tc_counter,
+                    )
+                else:
+                    _append_tracked_change_run(paragraph, 'ins', txt, st['insertion'], st, tc_counter, defaults)
             elif st['href']:
-                _append_hyperlink_run(paragraph, st['href'], txt, st, defaults)
+                _append_hyperlink_run(
+                    paragraph, st['href'], txt, st, defaults,
+                    existing_href_to_rid=existing_href_to_rid,
+                )
             else:
                 run = paragraph.add_run(txt)
                 _apply_style_to_run(run, st, defaults=defaults)
@@ -2973,6 +3376,128 @@ def _render_inline_nodes(
             _append_ooxml_field(paragraph, f'REF {safe_bm} \\h', default_value=display, rpr=rpr)
             if comment_ctx is not None:
                 comment_ctx['last_paragraph'] = paragraph
+        elif ntype == 'footnote':
+            _sync_comments(st['comments'])
+            fn_attrs = node.get('attrs') or {}
+            kind = 'endnote' if str(fn_attrs.get('kind') or 'footnote').lower() == 'endnote' else 'footnote'
+            note_text = str(fn_attrs.get('text') or '')
+            if notes_ctx is not None:
+                if kind == 'endnote':
+                    nid = notes_ctx['en_counter']
+                    notes_ctx['en_counter'] += 1
+                    notes_ctx['endnotes'].append((nid, note_text))
+                else:
+                    nid = notes_ctx['fn_counter']
+                    notes_ctx['fn_counter'] += 1
+                    notes_ctx['footnotes'].append((nid, note_text))
+            else:
+                nid = 1
+            r_el = OxmlElement('w:r')
+            rpr = OxmlElement('w:rPr')
+            va = OxmlElement('w:vertAlign')
+            va.set(qn('w:val'), 'superscript')
+            rpr.append(va)
+            r_el.append(rpr)
+            ref_el = OxmlElement(f'w:{kind}Reference')
+            ref_el.set(qn('w:id'), str(nid))
+            r_el.append(ref_el)
+            paragraph._p.append(r_el)
+            if comment_ctx is not None:
+                comment_ctx['last_paragraph'] = paragraph
+
+
+def _ensure_multilevel_numbering_ids(container) -> Tuple[int, int]:
+    """Ensure multi-level bullet and ordered abstractNum definitions exist in ``numbering.xml``."""
+    part = getattr(container, 'part', None)
+    numbering_part = getattr(part, 'numbering_part', None) if part is not None else None
+    if numbering_part is None:
+        return 0, 0
+    numbering_el = numbering_part.numbering_definitions._numbering
+    bullet_ab_id: Optional[int] = None
+    ordered_ab_id: Optional[int] = None
+    used_ab_ids = set()
+    for ab in numbering_el.findall(_wtag('abstractNum')):
+        ab_id = _safe_int(ab.get(_wtag('abstractNumId')))
+        if ab_id is not None:
+            used_ab_ids.add(ab_id)
+        name_el = ab.find(_wtag('name'))
+        nm = name_el.get(_wtag('val')) if name_el is not None else ''
+        if nm == 'NP_Bullet' and ab_id is not None:
+            bullet_ab_id = ab_id
+        elif nm == 'NP_Ordered' and ab_id is not None:
+            ordered_ab_id = ab_id
+
+    def _next_ab_id() -> int:
+        cand = 1
+        while cand in used_ab_ids:
+            cand += 1
+        used_ab_ids.add(cand)
+        return cand
+
+    def _add_abstract(ab_id: int, name: str, ordered: bool):
+        ab_el = OxmlElement('w:abstractNum')
+        ab_el.set(qn('w:abstractNumId'), str(ab_id))
+        mlt = OxmlElement('w:multiLevelType')
+        mlt.set(qn('w:val'), 'multilevel')
+        ab_el.append(mlt)
+        nm_el = OxmlElement('w:name')
+        nm_el.set(qn('w:val'), name)
+        ab_el.append(nm_el)
+        bullet_glyphs = ('•', '◦', '▪')
+        ord_fmts = ('decimal', 'lowerLetter', 'lowerRoman')
+        for ilvl in range(9):
+            lvl = OxmlElement('w:lvl')
+            lvl.set(qn('w:ilvl'), str(ilvl))
+            st_el = OxmlElement('w:start')
+            st_el.set(qn('w:val'), '1')
+            lvl.append(st_el)
+            fmt_el = OxmlElement('w:numFmt')
+            fmt_el.set(qn('w:val'), ord_fmts[ilvl % 3] if ordered else 'bullet')
+            lvl.append(fmt_el)
+            txt_el = OxmlElement('w:lvlText')
+            txt_el.set(qn('w:val'), f'%{ilvl + 1}.' if ordered else bullet_glyphs[ilvl % 3])
+            lvl.append(txt_el)
+            jc_el = OxmlElement('w:lvlJc')
+            jc_el.set(qn('w:val'), 'left')
+            lvl.append(jc_el)
+            ppr = OxmlElement('w:pPr')
+            ind = OxmlElement('w:ind')
+            ind.set(qn('w:left'), str(720 * (ilvl + 1)))
+            ind.set(qn('w:hanging'), '360')
+            ppr.append(ind)
+            lvl.append(ppr)
+            ab_el.append(lvl)
+        if hasattr(numbering_el, 'insert_element_before'):
+            numbering_el.insert_element_before(ab_el, 'w:num', 'w:numIdMacAtCleanup')
+        else:
+            numbering_el.append(ab_el)
+
+    if bullet_ab_id is None:
+        bullet_ab_id = _next_ab_id()
+        _add_abstract(bullet_ab_id, 'NP_Bullet', False)
+    if ordered_ab_id is None:
+        ordered_ab_id = _next_ab_id()
+        _add_abstract(ordered_ab_id, 'NP_Ordered', True)
+    return bullet_ab_id, ordered_ab_id
+
+
+def _allocate_list_num_id(container, is_ordered: bool, ilvl: int, start_num: int) -> Optional[int]:
+    part = getattr(container, 'part', None)
+    numbering_part = getattr(part, 'numbering_part', None) if part is not None else None
+    if numbering_part is None:
+        return None
+    bullet_ab_id, ordered_ab_id = _ensure_multilevel_numbering_ids(container)
+    ab_id = ordered_ab_id if is_ordered else bullet_ab_id
+    numbering_el = numbering_part.numbering_definitions._numbering
+    num_el = numbering_el.add_num(ab_id)
+    if is_ordered and start_num != 1:
+        ov = OxmlElement('w:lvlOverride')
+        ov.set(qn('w:ilvl'), str(ilvl))
+        so = OxmlElement('w:startOverride')
+        so.set(qn('w:val'), str(start_num))
+        ov.append(so)
+        num_el.append(ov)
+    return int(num_el.numId)
 
 
 def _populate_list(
@@ -2982,10 +3507,22 @@ def _populate_list(
     comment_ctx: Optional[dict],
     tc_counter: List[int],
     max_width_in: float,
+    notes_ctx: Optional[dict] = None,
+    parent_num_id: Optional[int] = None,
+    parent_ltype: Optional[str] = None,
 ):
     ltype = list_node.get('type')
     start_num = int((list_node.get('attrs') or {}).get('start') or 1)
-    for idx, item in enumerate(list_node.get('content') or (), start=start_num):
+    ilvl = min(8, max(0, depth))
+    if ltype in ('bulletList', 'orderedList'):
+        if parent_num_id is not None and parent_ltype == ltype and (ltype != 'orderedList' or start_num == 1):
+            cur_num_id: Optional[int] = parent_num_id
+        else:
+            cur_num_id = _allocate_list_num_id(container, ltype == 'orderedList', ilvl, start_num)
+    else:
+        cur_num_id = None
+
+    for item in list_node.get('content') or ():
         if not isinstance(item, dict):
             continue
         checked = (item.get('attrs') or {}).get('checked', False)
@@ -2993,27 +3530,32 @@ def _populate_list(
         for child in item.get('content') or ():
             ctype = child.get('type')
             if ctype in ('bulletList', 'orderedList', 'taskList'):
-                _populate_list(container, child, depth + 1, comment_ctx, tc_counter, max_width_in)
+                _populate_list(
+                    container, child, depth + 1, comment_ctx, tc_counter, max_width_in,
+                    notes_ctx=notes_ctx, parent_num_id=cur_num_id, parent_ltype=ltype,
+                )
             elif ctype == 'paragraph':
-                if first_para and ltype in ('bulletList', 'orderedList') and depth == 0:
-                    style_name = 'List Bullet' if ltype == 'bulletList' else 'List Number'
-                    try:
-                        p = container.add_paragraph(style=style_name)
-                    except KeyError:
-                        p = container.add_paragraph()
-                else:
-                    p = container.add_paragraph()
-                    if depth > 0 or ltype == 'taskList':
-                        p.paragraph_format.left_indent = Inches(0.35 * (depth + 1))
+                p = container.add_paragraph()
+                if first_para and cur_num_id is not None:
+                    p_pr = p._p.get_or_add_pPr()
+                    num_pr = p_pr.get_or_add_numPr()
+                    ilvl_el = OxmlElement('w:ilvl')
+                    ilvl_el.set(qn('w:val'), str(ilvl))
+                    nid_el = OxmlElement('w:numId')
+                    nid_el.set(qn('w:val'), str(cur_num_id))
+                    num_pr.append(ilvl_el)
+                    num_pr.append(nid_el)
+                elif depth > 0 or ltype == 'taskList':
+                    p.paragraph_format.left_indent = Inches(0.35 * (depth + 1))
 
                 if first_para and ltype == 'taskList':
                     p.add_run('☑ ' if checked else '☐ ')
-                elif first_para and depth > 0:
-                    prefix = f'{idx}. ' if ltype == 'orderedList' else '• '
-                    p.add_run(prefix)
 
                 _apply_paragraph_attrs(p, child.get('attrs'))
-                _render_inline_nodes(p, child.get('content') or [], comment_ctx, tc_counter, max_width_in)
+                _render_inline_nodes(
+                    p, child.get('content') or [], comment_ctx, tc_counter, max_width_in,
+                    notes_ctx=notes_ctx,
+                )
                 first_para = False
 
 
@@ -3305,6 +3847,7 @@ def _populate_table(
     tc_counter: List[int],
     max_width_in: float,
     accent_hex: str = '#5b21b6',
+    notes_ctx: Optional[dict] = None,
 ):
     rows_pm = [r for r in (table_node.get('content') or []) if isinstance(r, dict) and r.get('type') == 'tableRow']
     if not rows_pm:
@@ -3339,6 +3882,28 @@ def _populate_table(
     if max_cols <= 0:
         return
 
+    avail_twips = max(480, int(round(max_width_in * _TWIPS_PER_INCH)))
+    col_px: Dict[int, float] = {}
+    for _, c_idx, colspan, _, cell_node in placements:
+        cw = (cell_node.get('attrs') or {}).get('colwidth')
+        if isinstance(cw, list):
+            for k in range(colspan):
+                if c_idx + k < max_cols and k < len(cw):
+                    val = cw[k]
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                        col_px.setdefault(c_idx + k, float(val))
+
+    has_explicit_colwidths = bool(col_px)
+    default_col_tw = max(240, avail_twips // max_cols)
+    col_twips: List[int] = [
+        max(240, int(round(col_px[c] * 15.0))) if c in col_px else default_col_tw
+        for c in range(max_cols)
+    ]
+    total_tw = sum(col_twips)
+    if total_tw > avail_twips and total_tw > 0:
+        scale = avail_twips / float(total_tw)
+        col_twips = [max(240, int(round(w * scale))) for w in col_twips]
+
     table_style = _normalize_table_style((table_node.get('attrs') or {}).get('tableStyle'))
     tbl = container.add_table(rows=num_rows, cols=max_cols)
     base_word_style = 'Normal Table' if table_style in ('apa', 'striped') else 'Table Grid'
@@ -3347,6 +3912,20 @@ def _populate_table(
     except KeyError:
         pass
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    if has_explicit_colwidths:
+        tbl.autofit = False
+
+    tbl_grid = tbl._tbl.find(_wtag('tblGrid'))
+    if tbl_grid is None:
+        tbl_grid = OxmlElement('w:tblGrid')
+        tbl._tbl.insert(1, tbl_grid)
+    else:
+        for gc in list(tbl_grid.findall(_wtag('gridCol'))):
+            tbl_grid.remove(gc)
+    for w_tw in col_twips:
+        gc = OxmlElement('w:gridCol')
+        gc.set(qn('w:w'), str(w_tw))
+        tbl_grid.append(gc)
 
     clean_accent = (_normalize_hex(accent_hex) or '#5b21b6')[1:].upper()
     light_tint = _blend_hex_with_white(clean_accent, 0.90)
@@ -3415,8 +3994,41 @@ def _populate_table(
             is_odd_body = (r_idx % 2 == 1)
 
         tc_pr = docx_cell._tc.get_or_add_tcPr()
+        cell_tw = sum(col_twips[c_idx:c_idx + colspan])
+        existing_tcw = tc_pr.find(_wtag('tcW'))
+        if existing_tcw is not None:
+            tc_pr.remove(existing_tcw)
+        tc_w = OxmlElement('w:tcW')
+        tc_w.set(qn('w:w'), str(cell_tw))
+        tc_w.set(qn('w:type'), 'dxa')
+        if hasattr(tc_pr, 'insert_element_before'):
+            tc_pr.insert_element_before(
+                tc_w, 'w:gridSpan', 'w:hMerge', 'w:vMerge', 'w:tcBorders',
+                'w:shd', 'w:noWrap', 'w:tcMar', 'w:textDirection',
+                'w:tcFitText', 'w:vAlign', 'w:hideMark',
+            )
+        else:
+            tc_pr.append(tc_w)
+
+        tc_bdr_spec: Dict[str, Tuple[str, int, str]] = {}
         if table_style == 'apa' and r_idx in apa_hdr_rows:
-            _set_xml_borders(tc_pr, 'tcBorders', {'bottom': ('single', 6, '000000')})
+            tc_bdr_spec['bottom'] = ('single', 6, '000000')
+        raw_cb = attrs.get('cellBorders')
+        if isinstance(raw_cb, dict):
+            for edge in ('top', 'bottom', 'left', 'right'):
+                ed = raw_cb.get(edge)
+                if not isinstance(ed, dict):
+                    continue
+                b_val = str(ed.get('val') or 'single').strip()
+                b_sz = _safe_int(ed.get('sz'), 0 if b_val.lower() in ('none', 'nil') else 4) or 0
+                raw_col = str(ed.get('color') or 'auto').strip()
+                if raw_col.startswith('#'):
+                    raw_col = raw_col[1:].upper()
+                elif raw_col.lower() != 'auto':
+                    raw_col = raw_col.upper()
+                tc_bdr_spec[edge] = (b_val, b_sz, raw_col)
+        if tc_bdr_spec:
+            _set_xml_borders(tc_pr, 'tcBorders', tc_bdr_spec)
 
         if bg:
             _set_cell_shading(tc_pr, bg[1:].upper())
@@ -3443,7 +4055,7 @@ def _populate_table(
         cell_blocks = cell_node.get('content') or [{'type': 'paragraph'}]
         initial_p = docx_cell.paragraphs[0] if docx_cell.paragraphs else None
         first_p_used = False
-        cell_width = max_width_in / max_cols
+        cell_width = cell_tw / _TWIPS_PER_INCH
 
         def _next_cell_paragraph():
             nonlocal first_p_used
@@ -3468,7 +4080,8 @@ def _populate_table(
                 p = _next_cell_paragraph()
                 _apply_paragraph_attrs(p, blk.get('attrs'))
                 _render_inline_nodes(
-                    p, blk.get('content') or [], comment_ctx, tc_counter, cell_width, defaults=cell_defaults
+                    p, blk.get('content') or [], comment_ctx, tc_counter, cell_width,
+                    defaults=cell_defaults, notes_ctx=notes_ctx,
                 )
             elif btype == 'blockquote':
                 bq_defaults: Dict[str, Any] = {'italic': True, 'color_rgb': RGBColor(0x55, 0x55, 0x55)}
@@ -3480,7 +4093,8 @@ def _populate_table(
                         _style_blockquote_paragraph(p)
                         _apply_paragraph_attrs(p, child.get('attrs'))
                         _render_inline_nodes(
-                            p, child.get('content') or [], comment_ctx, tc_counter, cell_width, defaults=bq_defaults
+                            p, child.get('content') or [], comment_ctx, tc_counter, cell_width,
+                            defaults=bq_defaults, notes_ctx=notes_ctx,
                         )
             elif btype == 'codeBlock':
                 p = _next_cell_paragraph()
@@ -3494,7 +4108,7 @@ def _populate_table(
                     p.style = 'Caption'
                 except KeyError:
                     pass
-                _render_caption_paragraph(p, blk, comment_ctx, tc_counter, cell_width)
+                _render_caption_paragraph(p, blk, comment_ctx, tc_counter, cell_width, notes_ctx=notes_ctx)
             elif btype == 'image':
                 p = _next_cell_paragraph()
                 _render_image_block_paragraph(p, blk.get('attrs') or {}, cell_width)
@@ -3503,13 +4117,14 @@ def _populate_table(
                 _render_shape_block_paragraph(p, blk.get('attrs') or {}, cell_width)
             elif btype in ('bulletList', 'orderedList', 'taskList'):
                 before_cnt = len(docx_cell.paragraphs)
-                _populate_list(docx_cell, blk, 0, comment_ctx, tc_counter, cell_width)
+                _populate_list(docx_cell, blk, 0, comment_ctx, tc_counter, cell_width, notes_ctx=notes_ctx)
                 if len(docx_cell.paragraphs) > before_cnt:
                     _discard_unused_initial_p()
             elif btype == 'table':
                 _close_open_comments(comment_ctx)
                 _populate_table(
-                    docx_cell, blk, comment_ctx, tc_counter, cell_width, accent_hex=accent_hex
+                    docx_cell, blk, comment_ctx, tc_counter, cell_width,
+                    accent_hex=accent_hex, notes_ctx=notes_ctx,
                 )
                 _discard_unused_initial_p()
                 # python-docx add_table() appends a mandatory trailing empty <w:p> after <w:tbl>;
@@ -3529,6 +4144,7 @@ def _render_caption_paragraph(
     max_width_in: float,
     bm_counter: Optional[List[int]] = None,
     cap_counters: Optional[Dict[str, int]] = None,
+    notes_ctx: Optional[dict] = None,
 ):
     """Render a caption block node into a Caption-styled paragraph with bookmark and SEQ field."""
     attrs = node.get('attrs') or {}
@@ -3567,11 +4183,138 @@ def _render_caption_paragraph(
     p.add_run(f'{label} ')
     _append_ooxml_field(p, f'SEQ {label} \\* ARABIC', default_value=str(number))
     p.add_run(': ')
-    _render_inline_nodes(p, node.get('content') or [], comment_ctx, tc_counter, max_width_in)
+    _render_inline_nodes(p, node.get('content') or [], comment_ctx, tc_counter, max_width_in, notes_ctx=notes_ctx)
 
     bm_end = OxmlElement('w:bookmarkEnd')
     bm_end.set(qn('w:id'), str(bm_id))
     p._p.append(bm_end)
+
+
+def _render_toc_block(doc, attrs: dict):
+    """Render a ``tocBlock`` node as an OOXML Table of Contents <w:sdt> with updateFields."""
+    title = str(attrs.get('title') or 'Table of Contents').strip() or 'Table of Contents'
+    try:
+        max_level = max(1, min(6, int(attrs.get('maxLevel') or 3)))
+    except (TypeError, ValueError):
+        max_level = 3
+    entries = [e for e in (attrs.get('entries') or ()) if isinstance(e, dict)]
+
+    sdt = OxmlElement('w:sdt')
+    sdt_pr = OxmlElement('w:sdtPr')
+    dpo = OxmlElement('w:docPartObj')
+    dpg = OxmlElement('w:docPartGallery')
+    dpg.set(qn('w:val'), 'Table of Contents')
+    dpo.append(dpg)
+    dpo.append(OxmlElement('w:docPartUnique'))
+    sdt_pr.append(dpo)
+    sdt.append(sdt_pr)
+
+    sdt_content = OxmlElement('w:sdtContent')
+
+    # Title paragraph
+    tp = OxmlElement('w:p')
+    tp_pr = OxmlElement('w:pPr')
+    tp_style = OxmlElement('w:pStyle')
+    tp_style.set(qn('w:val'), 'TOCHeading')
+    tp_pr.append(tp_style)
+    tp.append(tp_pr)
+    tr = OxmlElement('w:r')
+    tr_pr = OxmlElement('w:rPr')
+    tr_pr.append(OxmlElement('w:b'))
+    tr_sz = OxmlElement('w:sz')
+    tr_sz.set(qn('w:val'), '28')
+    tr_pr.append(tr_sz)
+    tr.append(tr_pr)
+    tt = OxmlElement('w:t')
+    if title != title.strip():
+        tt.set(qn('xml:space'), 'preserve')
+    tt.text = title
+    tr.append(tt)
+    tp.append(tr)
+    sdt_content.append(tp)
+
+    def _append_fld_char(p_el, ftype: str):
+        r = OxmlElement('w:r')
+        fc = OxmlElement('w:fldChar')
+        fc.set(qn('w:fldCharType'), ftype)
+        r.append(fc)
+        p_el.append(r)
+
+    def _append_toc_instr(p_el):
+        r = OxmlElement('w:r')
+        instr = OxmlElement('w:instrText')
+        instr.set(qn('xml:space'), 'preserve')
+        instr.text = f' TOC \\o "1-{max_level}" \\h \\z \\u '
+        r.append(instr)
+        p_el.append(r)
+
+    if entries:
+        for idx, entry in enumerate(entries):
+            try:
+                lvl = max(1, min(6, int(entry.get('level') or 1)))
+            except (TypeError, ValueError):
+                lvl = 1
+            etext = str(entry.get('text') or '').strip()
+            ep = OxmlElement('w:p')
+            ep_pr = OxmlElement('w:pPr')
+            ep_style = OxmlElement('w:pStyle')
+            ep_style.set(qn('w:val'), f'TOC{lvl}')
+            ep_pr.append(ep_style)
+            if lvl > 1:
+                ind = OxmlElement('w:ind')
+                ind.set(qn('w:left'), str((lvl - 1) * 240))
+                ep_pr.append(ind)
+            ep.append(ep_pr)
+            if idx == 0:
+                _append_fld_char(ep, 'begin')
+                _append_toc_instr(ep)
+                _append_fld_char(ep, 'separate')
+            er = OxmlElement('w:r')
+            et = OxmlElement('w:t')
+            if etext != etext.strip():
+                et.set(qn('xml:space'), 'preserve')
+            et.text = etext
+            er.append(et)
+            ep.append(er)
+            if idx == len(entries) - 1:
+                _append_fld_char(ep, 'end')
+            sdt_content.append(ep)
+    else:
+        ep = OxmlElement('w:p')
+        _append_fld_char(ep, 'begin')
+        _append_toc_instr(ep)
+        _append_fld_char(ep, 'separate')
+        _append_fld_char(ep, 'end')
+        sdt_content.append(ep)
+
+    sdt.append(sdt_content)
+    body_el = doc._body._body
+    sect_pr = body_el.find(_wtag('sectPr'))
+    if sect_pr is not None:
+        sect_pr.addprevious(sdt)
+    else:
+        body_el.append(sdt)
+
+    settings_el = doc.settings.element
+    uf_el = settings_el.find(_wtag('updateFields'))
+    if uf_el is None:
+        uf_el = OxmlElement('w:updateFields')
+        uf_el.set(qn('w:val'), 'true')
+        if hasattr(settings_el, 'insert_element_before'):
+            settings_el.insert_element_before(
+                uf_el,
+                'w:hdrShapeDefaults', 'w:footnotePr', 'w:endnotePr', 'w:compat',
+                'w:docVars', 'w:rsids', 'm:mathPr', 'w:attachedSchema',
+                'w:themeFontLang', 'w:clrSchemeMapping', 'w:doNotIncludeSubdocsInStats',
+                'w:doNotAutoCompressPictures', 'w:forceUpgrade', 'w:captions',
+                'w:readModeInkLockDown', 'w:smartTagType', 'sl:schemaLibrary',
+                'w:shapeDefaults', 'w:doNotEmbedSmartTags', 'w:decimalSymbol',
+                'w:listSeparator',
+            )
+        else:
+            settings_el.append(uf_el)
+    else:
+        uf_el.set(qn('w:val'), 'true')
 
 
 def _populate_blocks(
@@ -3582,6 +4325,7 @@ def _populate_blocks(
     tc_counter: List[int],
     usable_width_in: float,
     accent_hex: str = '#5b21b6',
+    notes_ctx: Optional[dict] = None,
 ):
     cur_orient = str(page_setup.get('orientation') or 'portrait').strip().lower()
     try:
@@ -3602,12 +4346,12 @@ def _populate_blocks(
             level = max(1, min(6, int(attrs.get('level') or 1)))
             h = doc.add_heading(level=level)
             _apply_paragraph_attrs(h, attrs)
-            _render_inline_nodes(h, node.get('content') or [], comment_ctx, tc_counter, cur_width)
+            _render_inline_nodes(h, node.get('content') or [], comment_ctx, tc_counter, cur_width, notes_ctx=notes_ctx)
 
         elif ntype == 'paragraph':
             p = doc.add_paragraph()
             _apply_paragraph_attrs(p, attrs)
-            _render_inline_nodes(p, node.get('content') or [], comment_ctx, tc_counter, cur_width)
+            _render_inline_nodes(p, node.get('content') or [], comment_ctx, tc_counter, cur_width, notes_ctx=notes_ctx)
 
         elif ntype == 'blockquote':
             for child in node.get('content') or [{'type': 'paragraph'}]:
@@ -3622,6 +4366,7 @@ def _populate_blocks(
                         tc_counter,
                         cur_width,
                         defaults={'italic': True, 'color_rgb': RGBColor(0x55, 0x55, 0x55)},
+                        notes_ctx=notes_ctx,
                     )
 
         elif ntype == 'codeBlock':
@@ -3629,7 +4374,7 @@ def _populate_blocks(
             _render_code_block_paragraph(p, node)
 
         elif ntype in ('bulletList', 'orderedList', 'taskList'):
-            _populate_list(doc, node, 0, comment_ctx, tc_counter, cur_width)
+            _populate_list(doc, node, 0, comment_ctx, tc_counter, cur_width, notes_ctx=notes_ctx)
 
         elif ntype == 'horizontalRule':
             p = doc.add_paragraph()
@@ -3684,8 +4429,12 @@ def _populate_blocks(
                 p = doc.add_paragraph()
             _render_caption_paragraph(
                 p, node, comment_ctx, tc_counter, cur_width,
-                bm_counter=bm_counter, cap_counters=cap_counters,
+                bm_counter=bm_counter, cap_counters=cap_counters, notes_ctx=notes_ctx,
             )
+
+        elif ntype == 'tocBlock':
+            _close_open_comments(comment_ctx)
+            _render_toc_block(doc, attrs)
 
         elif ntype == 'image':
             p = doc.add_paragraph()
@@ -3715,12 +4464,43 @@ def _populate_blocks(
 
         elif ntype == 'table':
             _close_open_comments(comment_ctx)
-            _populate_table(doc, node, comment_ctx, tc_counter, cur_width, accent_hex=accent_hex)
+            _populate_table(doc, node, comment_ctx, tc_counter, cur_width, accent_hex=accent_hex, notes_ctx=notes_ctx)
 
     _close_open_comments(comment_ctx)
 
 
-def _word_paragraph(element, previous, current, counter, comments):
+def _collect_inplace_text_runs(element: etree._Element) -> Optional[List[etree._Element]]:
+    """Collect ``<w:t>`` elements from direct runs and ``<w:hyperlink>`` runs if structure is plain."""
+    texts: List[etree._Element] = []
+    allowed_run_children = {_wtag('rPr'), _wtag('t'), _wtag('commentReference')}
+    for child in element:
+        tag = child.tag
+        if tag in (_wtag('pPr'), _wtag('commentRangeStart'), _wtag('commentRangeEnd')):
+            continue
+        if tag == _wtag('r'):
+            if any(sub.tag not in allowed_run_children for sub in child):
+                return None
+            texts.extend(child.findall(_wtag('t')))
+        elif tag == _wtag('hyperlink'):
+            for sub in child:
+                if sub.tag != _wtag('r') or any(r_ch.tag not in allowed_run_children for r_ch in sub):
+                    return None
+                texts.extend(sub.findall(_wtag('t')))
+        else:
+            return None
+    return texts
+
+
+def _word_paragraph(
+    element,
+    previous,
+    current,
+    counter,
+    comments,
+    rels: Optional[Dict[str, Dict[str, str]]] = None,
+    cid_mapping: Optional[Dict[str, str]] = None,
+    review_changed: bool = False,
+):
     from docx.text.paragraph import Paragraph
     if element.tag != _wtag("p") or current["type"] not in ("paragraph", "heading"):
         return False
@@ -3749,8 +4529,8 @@ def _word_paragraph(element, previous, current, counter, comments):
         return True
 
     # Keep the original runs, including invisible Word properties, wherever possible.
-    texts = element.findall("./" + _wtag("r") + "/" + _wtag("t"))
-    if len(texts) == len(old) == len(new) and all(
+    texts = _collect_inplace_text_runs(element)
+    if texts is not None and len(texts) == len(old) == len(new) and all(
         a["type"] == "text" and xml.text == a["text"] and b.get("text")
         and dict(a, text=b["text"]) == b for xml, a, b in zip(texts, old, new)
     ):
@@ -3759,32 +4539,100 @@ def _word_paragraph(element, previous, current, counter, comments):
             xml.set(qn("xml:space"), "preserve")
         return True
 
-    # Rebuild only plain text runs. Do not erase fields, drawings, bookmarks or hidden anchors.
-    allowed = {_wtag(k) for k in ("r", "rPr", "t", "delText", "ins", "del", "tab", "br")}
+    # Rebuild only plain text runs (and unchanged hyperlinks / self-contained comments).
+    # Do not erase fields, drawings, bookmarks, or footnotes.
+    allowed = {_wtag(k) for k in (
+        "r", "rPr", "t", "delText", "ins", "del", "tab", "br",
+        "hyperlink", "commentRangeStart", "commentRangeEnd", "commentReference",
+    )}
     for child in element:
         if child.tag == _wtag("pPr"):
             continue
         if any(n.tag not in allowed and n.getparent().tag != _wtag("rPr")
                for n in child.iter()):
             return False
-    if any(n["type"] not in ("text", "hardBreak") or
-           any(m["type"] == "link" or (m["type"] == "comment" and not comments)
-               for m in n.get("marks", [])) for n in new):
-        return False
+
+    existing_href_to_rid: Dict[str, str] = {}
+    for hl_el in element.findall(".//" + _wtag("hyperlink")):
+        rid = hl_el.get(f"{{{R_NS}}}id")
+        if rid and rels and rid in rels:
+            target = rels[rid].get("target") or ""
+            if target:
+                existing_href_to_rid[target] = rid
+
+    for n in new:
+        if n["type"] not in ("text", "hardBreak"):
+            return False
+        for m in n.get("marks", []):
+            mtype = m.get("type")
+            if mtype == "link":
+                href = str((m.get("attrs") or {}).get("href") or "")
+                if not href or (not href.startswith("#") and href not in existing_href_to_rid):
+                    return False
+            elif mtype == "comment" and not comments:
+                return False
+
     if "".join(t.text or "" for t in element.iter() if t.tag in (_wtag("t"), _wtag("delText"))) != "".join(
             n.get("text", "") for n in old):
         return False
+
+    # If the paragraph carries comment markers, verify they are self-contained and release them for re-render.
+    starts_in_el: set = set()
+    ends_in_el: set = set()
+    refs_in_el: set = set()
+    has_cmt_markers = any(
+        element.find(".//" + _wtag(t)) is not None
+        for t in ("commentRangeStart", "commentRangeEnd", "commentReference")
+    )
+    if has_cmt_markers:
+        if not comments:
+            return False
+        if review_changed:
+            rev_map = {cid: tid for tid, cids in comments.get("id_map", {}).items() for cid in cids}
+        else:
+            rev_map = cid_mapping or {}
+        for tag_name, bucket in (
+            ("commentRangeStart", starts_in_el),
+            ("commentRangeEnd", ends_in_el),
+            ("commentReference", refs_in_el),
+        ):
+            for marker in element.findall(".//" + _wtag(tag_name)):
+                tid = rev_map.get(marker.get(_wtag("id")) or "")
+                if not tid:
+                    return False
+                bucket.add(tid)
+        if not starts_in_el or starts_in_el != ends_in_el or starts_in_el != refs_in_el:
+            return False
+        for tid in starts_in_el:
+            comments.get("anchored", set()).discard(tid)
+            comments.get("started", set()).discard(tid)
+
     paragraph.clear()
-    _render_inline_nodes(paragraph, new, comments, counter, 6.5)
+    _render_inline_nodes(
+        paragraph, new, comments, counter, 6.5,
+        existing_href_to_rid=existing_href_to_rid,
+    )
     _close_open_comments(comments, paragraph)
     return True
 
 
-def _patch_word_block(element, old, new, counter, comments):
+def _patch_word_block(
+    element,
+    old,
+    new,
+    counter,
+    comments,
+    rels: Optional[Dict[str, Dict[str, str]]] = None,
+    cid_mapping: Optional[Dict[str, str]] = None,
+    review_changed: bool = False,
+):
     if old == new:
         return True
     if element.tag == _wtag("p"):
-        return _word_paragraph(element, old, new, counter, comments)
+        return _word_paragraph(
+            element, old, new, counter, comments,
+            rels=rels, cid_mapping=cid_mapping, review_changed=review_changed,
+        )
     children = {"table": ("tbl", "tr"), "tableRow": ("tr", "tc"),
                 "tableCell": ("tc", "p"), "tableHeader": ("tc", "p")}
     if old["type"] not in children or dict(old, content=new.get("content")) != new:
@@ -3793,8 +4641,296 @@ def _patch_word_block(element, old, new, counter, comments):
     nodes = element.findall(_wtag(child))
     left, right = old.get("content", []), new.get("content", [])
     return (element.tag == _wtag(parent) and len(nodes) == len(left) == len(right)
-            and all(_patch_word_block(el, a, b, counter, comments)
-                    for el, a, b in zip(nodes, left, right)))
+            and all(_patch_word_block(
+                el, a, b, counter, comments,
+                rels=rels, cid_mapping=cid_mapping, review_changed=review_changed,
+            ) for el, a, b in zip(nodes, left, right)))
+
+
+def _build_hf_part_bytes(
+    tag_name: str,
+    text: str,
+    include_page_nums: bool = False,
+    existing_bytes: Optional[bytes] = None,
+) -> bytes:
+    """Build or update a ``word/headerN.xml`` or ``word/footerN.xml`` XML payload."""
+    from docx.oxml import parse_xml
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    if existing_bytes:
+        try:
+            hf_root = etree.fromstring(existing_bytes, parser)
+            for p_el in list(hf_root.findall(_wtag('p'))):
+                hf_root.remove(p_el)
+        except Exception:
+            hf_root = parse_xml(f'<w:{tag_name} {nsdecls("w", "r")}/>')
+    else:
+        hf_root = parse_xml(f'<w:{tag_name} {nsdecls("w", "r")}/>')
+
+    p_el = OxmlElement('w:p')
+    p_pr = OxmlElement('w:pPr')
+    p_style = OxmlElement('w:pStyle')
+    p_style.set(qn('w:val'), 'Header' if tag_name == 'hdr' else 'Footer')
+    p_pr.append(p_style)
+    if text or include_page_nums:
+        jc = OxmlElement('w:jc')
+        jc.set(qn('w:val'), 'left')
+        p_pr.append(jc)
+    p_el.append(p_pr)
+
+    if text:
+        r_el = OxmlElement('w:r')
+        t_el = OxmlElement('w:t')
+        if text != text.strip():
+            t_el.set(qn('xml:space'), 'preserve')
+        t_el.text = text
+        r_el.append(t_el)
+        p_el.append(r_el)
+
+    if include_page_nums:
+        r_tab = OxmlElement('w:r')
+        tab = OxmlElement('w:ptab')
+        tab.set(qn('w:alignment'), 'right')
+        tab.set(qn('w:relativeTo'), 'margin')
+        tab.set(qn('w:leader'), 'none')
+        r_tab.append(tab)
+        p_el.append(r_tab)
+
+        def _add_plain(txt: str):
+            r = OxmlElement('w:r')
+            t = OxmlElement('w:t')
+            if txt != txt.strip():
+                t.set(qn('xml:space'), 'preserve')
+            t.text = txt
+            r.append(t)
+            p_el.append(r)
+
+        def _add_fld(fname: str):
+            for ftype in ('begin', 'separate', 'end'):
+                if ftype == 'separate':
+                    ri = OxmlElement('w:r')
+                    ins = OxmlElement('w:instrText')
+                    ins.set(qn('xml:space'), 'preserve')
+                    ins.text = f' {fname} '
+                    ri.append(ins)
+                    p_el.append(ri)
+                rf = OxmlElement('w:r')
+                fc = OxmlElement('w:fldChar')
+                fc.set(qn('w:fldCharType'), ftype)
+                rf.append(fc)
+                p_el.append(rf)
+                if ftype == 'separate':
+                    _add_plain('1')
+
+        _add_plain(' Page ')
+        _add_fld('PAGE')
+        _add_plain(' of ')
+        _add_fld('NUMPAGES')
+
+    hf_root.append(p_el)
+    return etree.tostring(hf_root, encoding='UTF-8', xml_declaration=True, standalone=True)
+
+
+def _apply_in_place_page_setup_to_zip(
+    body: etree._Element,
+    before_setup: dict,
+    after_setup: dict,
+    original: zipfile.ZipFile,
+    names: set,
+    parser: etree.XMLParser,
+    part_overrides: Dict[str, bytes],
+) -> bool:
+    """Update trailing ``body/w:sectPr`` and header/footer XML parts in-place when structure matches."""
+    sect_pr = body.find(_wtag('sectPr'))
+    if sect_pr is None:
+        return False
+
+    all_sect_prs = _collect_body_sect_prs(body)
+    geom_keys = (
+        'page_size', 'orientation', 'margin',
+        'margin_left_in', 'margin_right_in', 'margin_top_in', 'margin_bottom_in',
+        'columns',
+    )
+    if len(all_sect_prs) > 1 and any(before_setup.get(k) != after_setup.get(k) for k in geom_keys):
+        return False
+
+    merged_setup = copy.deepcopy(DEFAULT_PAGE_SETUP)
+    for k, v in (after_setup or {}).items():
+        if v is not None:
+            merged_setup[k] = v
+
+    _apply_page_setup_to_sectpr(sect_pr, merged_setup, apply_title_pg=True)
+
+    header_text = str(merged_setup.get('header_text') or '').strip()
+    footer_text = str(merged_setup.get('footer_text') or '').strip()
+    show_page_nums = bool(merged_setup.get('show_page_numbers', True))
+    diff_first = bool(merged_setup.get('different_first_page', False))
+    fp_header = str(merged_setup.get('first_page_header') or '').strip()
+    fp_footer = str(merged_setup.get('first_page_footer') or '').strip()
+
+    hf_keys = (
+        'header_text', 'footer_text', 'show_page_numbers',
+        'different_first_page', 'first_page_header', 'first_page_footer',
+    )
+    if not any(before_setup.get(k) != after_setup.get(k) for k in hf_keys):
+        return True
+
+    ct_ns = 'http://schemas.openxmlformats.org/package/2006/content-types'
+    header_rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/header'
+    footer_rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer'
+    header_ct = 'application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml'
+    footer_ct = 'application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml'
+
+    rels_path = 'word/_rels/document.xml.rels'
+    if rels_path in names:
+        rels_root = etree.fromstring(original.read(rels_path), parser)
+    else:
+        rels_root = etree.Element('Relationships', nsmap={None: REL_NS})
+
+    ct_root = etree.fromstring(original.read('[Content_Types].xml'), parser)
+    rels_modified = False
+
+    existing_rids = {el.get('Id') for el in rels_root.findall(f'{{{REL_NS}}}Relationship') if el.get('Id')}
+    rid_to_target = {
+        el.get('Id'): (el.get('Target') or '')
+        for el in rels_root.findall(f'{{{REL_NS}}}Relationship')
+        if el.get('Id')
+    }
+
+    def _next_rid() -> str:
+        n = 1
+        while f'rId{n}' in existing_rids:
+            n += 1
+        rid = f'rId{n}'
+        existing_rids.add(rid)
+        return rid
+
+    def _find_ref_target(ref_local: str, ref_type: str) -> Optional[str]:
+        for ref in sect_pr.findall(_wtag(ref_local)):
+            rt = (ref.get(_wtag('type')) or 'default').strip().lower()
+            if rt != ref_type:
+                continue
+            rid = ref.get(f'{{{R_NS}}}id')
+            if rid and rid in rid_to_target:
+                tgt = rid_to_target[rid].lstrip('/')
+                if not tgt.startswith('word/'):
+                    tgt = posixpath.normpath(posixpath.join('word', tgt))
+                if tgt in names or tgt in part_overrides:
+                    return tgt
+        return None
+
+    def _create_hf_part(is_header: bool, ref_type: str) -> str:
+        nonlocal rels_modified
+        prefix = 'header' if is_header else 'footer'
+        n = 1
+        while f'word/{prefix}{n}.xml' in names or f'word/{prefix}{n}.xml' in part_overrides:
+            n += 1
+        part_name = f'word/{prefix}{n}.xml'
+        rid = _next_rid()
+        rel_el = etree.SubElement(rels_root, f'{{{REL_NS}}}Relationship')
+        rel_el.set('Id', rid)
+        rel_el.set('Type', header_rel if is_header else footer_rel)
+        rel_el.set('Target', f'{prefix}{n}.xml')
+        rid_to_target[rid] = f'{prefix}{n}.xml'
+
+        ov_part = f'/{part_name}'
+        if not any(el.get('PartName') == ov_part for el in ct_root.findall(f'{{{ct_ns}}}Override')):
+            ov_el = etree.SubElement(ct_root, f'{{{ct_ns}}}Override')
+            ov_el.set('PartName', ov_part)
+            ov_el.set('ContentType', header_ct if is_header else footer_ct)
+
+        ref_tag = 'w:headerReference' if is_header else 'w:footerReference'
+        ref_el = OxmlElement(ref_tag)
+        ref_el.set(qn('w:type'), ref_type)
+        ref_el.set(qn('r:id'), rid)
+        if hasattr(sect_pr, 'insert_element_before'):
+            sect_pr.insert_element_before(
+                ref_el,
+                'w:footnotePr', 'w:endnotePr', 'w:type', 'w:pgSz', 'w:pgMar',
+                'w:paperSrc', 'w:pgBorders', 'w:lnNumType', 'w:pgNumType', 'w:cols',
+                'w:formProt', 'w:vAlign', 'w:noEndnote', 'w:titlePg',
+                'w:textDirection', 'w:bidi', 'w:rtlGutter', 'w:docGrid',
+                'w:printerSettings', 'w:sectPrChange',
+            )
+        else:
+            sect_pr.insert(0, ref_el)
+        rels_modified = True
+        return part_name
+
+    def _sync_hf(is_header: bool, ref_type: str, text: str, include_pg: bool):
+        ref_local = 'headerReference' if is_header else 'footerReference'
+        xml_tag = 'hdr' if is_header else 'ftr'
+        target_part = _find_ref_target(ref_local, ref_type)
+        if text or include_pg:
+            if target_part is None:
+                target_part = _create_hf_part(is_header, ref_type)
+                existing_bytes = None
+            else:
+                existing_bytes = part_overrides.get(target_part) or (original.read(target_part) if target_part in names else None)
+            part_overrides[target_part] = _build_hf_part_bytes(
+                xml_tag, text, include_page_nums=include_pg, existing_bytes=existing_bytes,
+            )
+        elif target_part is not None:
+            existing_bytes = part_overrides.get(target_part) or (original.read(target_part) if target_part in names else None)
+            part_overrides[target_part] = _build_hf_part_bytes(
+                xml_tag, '', include_page_nums=False, existing_bytes=existing_bytes,
+            )
+
+    if before_setup.get('header_text') != after_setup.get('header_text'):
+        _sync_hf(True, 'default', header_text, False)
+    if (before_setup.get('footer_text') != after_setup.get('footer_text')
+            or before_setup.get('show_page_numbers') != after_setup.get('show_page_numbers')):
+        _sync_hf(False, 'default', footer_text, show_page_nums)
+    if diff_first and (before_setup.get('first_page_header') != after_setup.get('first_page_header')
+                       or before_setup.get('different_first_page') != after_setup.get('different_first_page')):
+        _sync_hf(True, 'first', fp_header, False)
+    if diff_first and (before_setup.get('first_page_footer') != after_setup.get('first_page_footer')
+                       or before_setup.get('different_first_page') != after_setup.get('different_first_page')):
+        _sync_hf(False, 'first', fp_footer, False)
+
+    if rels_modified:
+        part_overrides[rels_path] = etree.tostring(rels_root, encoding='UTF-8', xml_declaration=True, standalone=True)
+        part_overrides['[Content_Types].xml'] = etree.tostring(ct_root, encoding='UTF-8', xml_declaration=True, standalone=True)
+
+    return True
+
+
+def _strip_comments_metadata_in_overrides(
+    original: zipfile.ZipFile,
+    names: set,
+    parser: etree.XMLParser,
+    part_overrides: Dict[str, bytes],
+):
+    """Remove comments/commentsExtended overrides and relationships when all comments are deleted."""
+    ct_ns = 'http://schemas.openxmlformats.org/package/2006/content-types'
+    ct_bytes = part_overrides.get('[Content_Types].xml') or original.read('[Content_Types].xml')
+    ct_root = etree.fromstring(ct_bytes, parser)
+    ct_changed = False
+    for ov in list(ct_root.findall(f'{{{ct_ns}}}Override')):
+        if ov.get('PartName') in ('/word/comments.xml', '/word/commentsExtended.xml'):
+            ct_root.remove(ov)
+            ct_changed = True
+    if ct_changed:
+        part_overrides['[Content_Types].xml'] = etree.tostring(
+            ct_root, encoding='UTF-8', xml_declaration=True, standalone=True,
+        )
+
+    rels_path = 'word/_rels/document.xml.rels'
+    if rels_path in names or rels_path in part_overrides:
+        rels_bytes = part_overrides.get(rels_path) or original.read(rels_path)
+        rels_root = etree.fromstring(rels_bytes, parser)
+        rels_changed = False
+        for rel in list(rels_root.findall(f'{{{REL_NS}}}Relationship')):
+            tgt = (rel.get('Target') or '').lstrip('/').lower()
+            rtype = (rel.get('Type') or '').lower()
+            if tgt in ('comments.xml', 'commentsextended.xml', 'word/comments.xml', 'word/commentsextended.xml') or (
+                'comments' in rtype
+            ):
+                rels_root.remove(rel)
+                rels_changed = True
+        if rels_changed:
+            part_overrides[rels_path] = etree.tostring(
+                rels_root, encoding='UTF-8', xml_declaration=True, standalone=True,
+            )
 
 
 def preserve_docx_text(source, before, after, output_path):
@@ -3803,15 +4939,17 @@ def preserve_docx_text(source, before, after, output_path):
     from docx.oxml import parse_xml
     if not source or not before or not str(source).lower().endswith(".docx"):
         return False
-    if before.get("page_setup") != after.get("page_setup"):
-        return False
+    before_setup = before.get("page_setup") or {}
+    after_setup = after.get("page_setup") or {}
+    page_setup_changed = before_setup != after_setup
     old = before["doc"].get("content", [])
     new = after["doc"].get("content", [])
     review_changed = before.get("comments", []) != after.get("comments", [])
-    if old == new and not review_changed:
+    if old == new and not review_changed and not page_setup_changed:
         shutil.copyfile(source, output_path)
         return True
 
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
     with zipfile.ZipFile(source) as original:
         names = set(original.namelist())
         if any(n.startswith("_xmlsignatures/") for n in names):
@@ -3821,22 +4959,39 @@ def preserve_docx_text(source, before, after, output_path):
         blocks = [el for el in body if el.tag != _wtag("sectPr")]
         if len(blocks) != len(old) and old != new:
             return False
+
+        part_overrides: Dict[str, bytes] = {}
+        if page_setup_changed:
+            if not _apply_in_place_page_setup_to_zip(
+                body, before_setup, after_setup, original, names, parser, part_overrides,
+            ):
+                return False
+
         counter = [1 + max((int(el.get(_wtag("id"))) for el in root.iter()
                             if el.get(_wtag("id"), "").isdigit()), default=0)]
+        rels = _parse_rels(original, names, parser)
+        mapping: Dict[str, str] = {}
+        if review_changed or after.get("comments") or before.get("comments"):
+            mapping = _build_cid_to_thread_id(original, names, parser, root)
+
         comments = None
+        initially_anchored: set = set()
         if review_changed:
             comments = comments_manager.prepare_docx_comment_context(after.get("comments", []))
-            if not comments["records"]:
-                return False
-            mapping = _build_cid_to_thread_id(original, names, etree.XMLParser(resolve_entities=False), root)
             seen = set()
             for tag in ("commentRangeStart", "commentRangeEnd", "commentReference"):
                 for marker in list(root.iter(_wtag(tag))):
                     thread = mapping.get(marker.get(_wtag("id")))
-                    ids = comments["id_map"].get(thread)
-                    if not ids:
-                        return False
+                    ids = comments["id_map"].get(thread) if thread else None
                     parent = marker.getparent()
+                    if not ids:
+                        parent.remove(marker)
+                        if (tag == "commentReference" and parent.tag == _wtag("r")
+                                and all(ch.tag == _wtag("rPr") for ch in parent)):
+                            gp = parent.getparent()
+                            if gp is not None:
+                                gp.remove(parent)
+                        continue
                     if (tag, thread) not in seen:
                         seen.add((tag, thread))
                         for cid in ids:
@@ -3846,6 +5001,22 @@ def preserve_docx_text(source, before, after, output_path):
                         if tag == "commentReference":
                             comments["anchored"].add(thread)
                     parent.remove(marker)
+        elif after.get("comments"):
+            id_map: Dict[str, List[str]] = {}
+            for cid, tid in mapping.items():
+                id_map.setdefault(tid, []).append(cid)
+            anchored: set = set()
+            for ref in root.iter(_wtag("commentReference")):
+                tid = mapping.get(ref.get(_wtag("id")) or "")
+                if tid:
+                    anchored.add(tid)
+            initially_anchored = set(anchored)
+            comments = {
+                "id_map": id_map,
+                "records": [],
+                "started": set(),
+                "anchored": anchored,
+            }
 
         if old != new:
             # Match the common ends before considering a contiguous insertion or removal.
@@ -3858,12 +5029,18 @@ def preserve_docx_text(source, before, after, output_path):
             left, right = old[start:len(old)-end], new[start:len(new)-end]
             if len(left) == len(right):
                 for el, a, b in zip(blocks[start:], left, right):
-                    if not _patch_word_block(el, a, b, counter, comments):
+                    if not _patch_word_block(
+                        el, a, b, counter, comments,
+                        rels=rels, cid_mapping=mapping, review_changed=review_changed,
+                    ):
                         return False
             elif not left:
                 for offset, node in enumerate(right):
                     el = OxmlElement("w:p")
-                    if node["type"] != "paragraph" or not _word_paragraph(el, None, node, counter, comments):
+                    if node["type"] != "paragraph" or not _word_paragraph(
+                        el, None, node, counter, comments,
+                        rels=rels, cid_mapping=mapping, review_changed=review_changed,
+                    ):
                         return False
                     body.insert(start + offset, el)
             elif not right:
@@ -3877,15 +5054,176 @@ def preserve_docx_text(source, before, after, output_path):
                     body.remove(el)
             else:
                 return False
-        if comments and set(comments["id_map"]) != comments["anchored"]:
+
+        if review_changed and comments and set(comments["id_map"]) != comments["anchored"]:
             return False
+        if not review_changed and comments and initially_anchored != comments["anchored"]:
+            return False
+
+        skip_parts: set = set()
+        if review_changed and comments is not None and not comments["records"]:
+            skip_parts.update(("word/comments.xml", "word/commentsExtended.xml"))
+            _strip_comments_metadata_in_overrides(original, names, parser, part_overrides)
+
         data = etree.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
         with zipfile.ZipFile(output_path, "w") as target:
             for info in original.infolist():
-                target.writestr(copy.copy(info), data if info.filename == "word/document.xml" else original.read(info))
-    if comments:
+                if info.filename in skip_parts:
+                    continue
+                if info.filename == "word/document.xml":
+                    payload_bytes = data
+                elif info.filename in part_overrides:
+                    payload_bytes = part_overrides[info.filename]
+                else:
+                    payload_bytes = original.read(info)
+                target.writestr(copy.copy(info), payload_bytes)
+            for fname, payload_bytes in part_overrides.items():
+                if fname not in names and fname not in skip_parts:
+                    target.writestr(fname, payload_bytes)
+    if review_changed and comments and comments["records"]:
         comments_manager.inject_docx_comments_parts(output_path, comments["records"])
     return True
+
+
+def _build_notes_xml_bytes(root_tag: str, item_tag: str, ref_tag: str, entries: List[Tuple[int, str]]) -> bytes:
+    """Build valid OOXML ``word/footnotes.xml`` or ``word/endnotes.xml`` bytes."""
+    root = etree.Element(_wtag(root_tag), nsmap={'w': W_NS})
+
+    def _add_special(ntype: str, nid: str, marker_tag: str):
+        el = etree.SubElement(root, _wtag(item_tag))
+        el.set(_wtag('type'), ntype)
+        el.set(_wtag('id'), nid)
+        p = etree.SubElement(el, _wtag('p'))
+        r = etree.SubElement(p, _wtag('r'))
+        etree.SubElement(r, _wtag(marker_tag))
+
+    _add_special('separator', '-1', 'separator')
+    _add_special('continuationSeparator', '0', 'continuationSeparator')
+
+    for nid, text in entries:
+        el = etree.SubElement(root, _wtag(item_tag))
+        el.set(_wtag('id'), str(nid))
+        lines = (text or '').split('\n') or ['']
+        for idx, line in enumerate(lines):
+            p = etree.SubElement(el, _wtag('p'))
+            if idx == 0:
+                r_ref = etree.SubElement(p, _wtag('r'))
+                rpr = etree.SubElement(r_ref, _wtag('rPr'))
+                va = etree.SubElement(rpr, _wtag('vertAlign'))
+                va.set(_wtag('val'), 'superscript')
+                etree.SubElement(r_ref, _wtag(ref_tag))
+                r_sp = etree.SubElement(p, _wtag('r'))
+                t_sp = etree.SubElement(r_sp, _wtag('t'))
+                t_sp.set(f'{{{XML_NS}}}space', 'preserve')
+                t_sp.text = ' '
+            r_txt = etree.SubElement(p, _wtag('r'))
+            t_txt = etree.SubElement(r_txt, _wtag('t'))
+            if line != line.strip():
+                t_txt.set(f'{{{XML_NS}}}space', 'preserve')
+            t_txt.text = line
+
+    return etree.tostring(root, encoding='UTF-8', xml_declaration=True, standalone=True)
+
+
+def _inject_docx_notes_parts(
+    docx_path: str,
+    footnotes: List[Tuple[int, str]],
+    endnotes: List[Tuple[int, str]],
+):
+    """Inject ``word/footnotes.xml`` and/or ``word/endnotes.xml`` into an existing ``.docx``."""
+    import shutil
+    if not footnotes and not endnotes:
+        return
+
+    ct_ns = 'http://schemas.openxmlformats.org/package/2006/content-types'
+    fn_rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes'
+    en_rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes'
+    fn_ct = 'application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml'
+    en_ct = 'application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml'
+
+    new_parts: Dict[str, bytes] = {}
+    ct_entries: List[Tuple[str, str]] = []
+    rel_entries: List[Tuple[str, str]] = []
+    if footnotes:
+        new_parts['word/footnotes.xml'] = _build_notes_xml_bytes('footnotes', 'footnote', 'footnoteRef', footnotes)
+        ct_entries.append(('/word/footnotes.xml', fn_ct))
+        rel_entries.append((fn_rel, 'footnotes.xml'))
+    if endnotes:
+        new_parts['word/endnotes.xml'] = _build_notes_xml_bytes('endnotes', 'endnote', 'endnoteRef', endnotes)
+        ct_entries.append(('/word/endnotes.xml', en_ct))
+        rel_entries.append((en_rel, 'endnotes.xml'))
+
+    abs_path = os.path.abspath(docx_path)
+    out_dir = os.path.dirname(abs_path) or '.'
+    fd, tmp_path = tempfile.mkstemp(prefix='docx_notes_', suffix='.docx', dir=out_dir)
+    os.close(fd)
+
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    skip_parts = set(new_parts.keys()) | {'[Content_Types].xml', 'word/_rels/document.xml.rels'}
+    try:
+        with zipfile.ZipFile(abs_path, 'r') as zin, zipfile.ZipFile(
+            tmp_path, 'w', compression=zipfile.ZIP_DEFLATED
+        ) as zout:
+            names = set(zin.namelist())
+            for info in zin.infolist():
+                if info.filename in skip_parts:
+                    continue
+                zout.writestr(info, zin.read(info.filename))
+
+            ct_root = etree.fromstring(zin.read('[Content_Types].xml'), parser)
+            overrides = {
+                el.get('PartName'): el
+                for el in ct_root.findall(f'{{{ct_ns}}}Override')
+                if el.get('PartName')
+            }
+            for part_name, ctype in ct_entries:
+                el = overrides.get(part_name)
+                if el is None:
+                    el = etree.SubElement(ct_root, f'{{{ct_ns}}}Override')
+                    el.set('PartName', part_name)
+                el.set('ContentType', ctype)
+            zout.writestr(
+                '[Content_Types].xml',
+                etree.tostring(ct_root, xml_declaration=True, encoding='UTF-8', standalone=True),
+            )
+
+            rels_path = 'word/_rels/document.xml.rels'
+            if rels_path in names:
+                rels_root = etree.fromstring(zin.read(rels_path), parser)
+            else:
+                rels_root = etree.Element('Relationships', nsmap={None: REL_NS})
+            existing_ids = {el.get('Id') for el in rels_root.findall(f'{{{REL_NS}}}Relationship') if el.get('Id')}
+            by_type = {el.get('Type'): el for el in rels_root.findall(f'{{{REL_NS}}}Relationship') if el.get('Type')}
+
+            def _next_rid() -> str:
+                n = 1
+                while f'rId{n}' in existing_ids:
+                    n += 1
+                rid = f'rId{n}'
+                existing_ids.add(rid)
+                return rid
+
+            for rtype, tgt in rel_entries:
+                if rtype not in by_type:
+                    el = etree.SubElement(rels_root, f'{{{REL_NS}}}Relationship')
+                    el.set('Id', _next_rid())
+                    el.set('Type', rtype)
+                    el.set('Target', tgt)
+            zout.writestr(
+                rels_path,
+                etree.tostring(rels_root, xml_declaration=True, encoding='UTF-8', standalone=True),
+            )
+            for pname, pbytes in new_parts.items():
+                zout.writestr(pname, pbytes)
+
+        shutil.move(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
@@ -3944,6 +5282,7 @@ def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
 
     comment_ctx = comments_manager.prepare_docx_comment_context(comments) if comments else None
     tc_counter = [1]
+    notes_ctx = {'footnotes': [], 'endnotes': [], 'fn_counter': 1, 'en_counter': 1}
 
     accent_hex = _normalize_hex(
         page_setup.get('accent_color')
@@ -3951,7 +5290,10 @@ def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
     ) or '#5b21b6'
 
     blocks = doc_node.get('content') if isinstance(doc_node, dict) else []
-    _populate_blocks(doc, blocks or [], page_setup, comment_ctx, tc_counter, usable_width_in, accent_hex=accent_hex)
+    _populate_blocks(
+        doc, blocks or [], page_setup, comment_ctx, tc_counter, usable_width_in,
+        accent_hex=accent_hex, notes_ctx=notes_ctx,
+    )
 
     if comment_ctx is not None:
         comments_manager.attach_unanchored_docx_comments(doc, comment_ctx)
@@ -3960,5 +5302,7 @@ def prosemirror_to_docx(payload: dict, output_path: str) -> bool:
 
     if comment_ctx is not None and comment_ctx.get('records'):
         comments_manager.inject_docx_comments_parts(output_path, comment_ctx['records'])
+    if notes_ctx['footnotes'] or notes_ctx['endnotes']:
+        _inject_docx_notes_parts(output_path, notes_ctx['footnotes'], notes_ctx['endnotes'])
 
     return True

@@ -27,7 +27,7 @@ interface SpellcheckPluginState {
   decorations: DecorationSet;
 }
 
-const WORD_REGEX = /([A-Za-z][A-Za-z'\u2019-]*[A-Za-z])/g;
+const WORD_REGEX = /([\p{L}][\p{L}'\u2019-]*[\p{L}])/gu;
 const SKIP_CONTAINERS = new Set(['codeBlock', 'mathBlock', 'mathInline', 'crossRef']);
 
 export const spellcheckPluginKey = new PluginKey<SpellcheckPluginState>('spellcheck');
@@ -440,6 +440,20 @@ export function ignoreSpellcheckWord(view: EditorView, word: string): void {
   view.dispatch(tr);
 }
 
+export function resetSpellcheckDocumentState(view: EditorView): void {
+  const prev = spellcheckPluginKey.getState(view.state);
+  if (!prev) return;
+  lastSentDeltaBatch.clear();
+  closeSpellcheckPopover();
+  const tr = view.state.tr
+    .setMeta('loadPayload', true)
+    .setMeta('addToHistory', false);
+  view.dispatch(tr);
+  if (prev.enabled) {
+    scheduleSpellcheckRequest(view);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // TipTap SpellcheckExtension
 // ---------------------------------------------------------------------------
@@ -472,6 +486,14 @@ export const SpellcheckExtension = Extension.create<SpellcheckOptions>({
             };
           },
           apply(tr, prev) {
+            if (tr.getMeta('loadPayload')) {
+              return {
+                ...prev,
+                misspelledMap: {},
+                ignoredWords: new Set<string>(),
+                decorations: DecorationSet.empty,
+              };
+            }
             const meta = tr.getMeta(spellcheckPluginKey) as SpellcheckPluginState | undefined;
             if (meta) {
               return meta;

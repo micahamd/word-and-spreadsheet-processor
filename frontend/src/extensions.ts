@@ -5,7 +5,7 @@ import Table, { TableView } from '@tiptap/extension-table';
 import TableCell from '@tiptap/extension-table-cell';
 import TableHeader from '@tiptap/extension-table-header';
 import type { Node as PMNode } from '@tiptap/pm/model';
-import { NodeSelection, Plugin, PluginKey } from '@tiptap/pm/state';
+import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
 import katex from 'katex';
 
@@ -62,7 +62,24 @@ declare module '@tiptap/core' {
     shapeBlock: {
       insertShape: (attrs?: Partial<ShapeAttrs>) => ReturnType;
     };
+    footnote: {
+      insertFootnote: (attrs?: { text?: string; kind?: FootnoteKind; id?: string }) => ReturnType;
+      insertEndnote: (attrs?: { text?: string; id?: string }) => ReturnType;
+      deleteFootnote: (id?: string) => ReturnType;
+    };
+    tocBlock: {
+      insertToc: (attrs?: { title?: string; maxLevel?: number }) => ReturnType;
+      updateToc: () => ReturnType;
+    };
   }
+}
+
+export type FootnoteKind = 'footnote' | 'endnote';
+
+export interface TocEntry {
+  level: number;
+  text: string;
+  pos: number;
 }
 
 export type ShapeKind = 'hline' | 'vline' | 'arrow' | 'rect' | 'roundRect' | 'ellipse';
@@ -439,6 +456,23 @@ export const CustomTableCell = TableCell.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
+      cellBorders: {
+        default: null,
+        parseHTML: (element) => {
+          const raw = element.getAttribute('data-cell-borders');
+          if (!raw) return null;
+          try {
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : null;
+          } catch {
+            return null;
+          }
+        },
+        renderHTML: (attributes) => {
+          if (!attributes.cellBorders || typeof attributes.cellBorders !== 'object') return {};
+          return { 'data-cell-borders': JSON.stringify(attributes.cellBorders) };
+        },
+      },
       backgroundColor: {
         default: null,
         parseHTML: (element) => element.style.backgroundColor || element.getAttribute('data-background-color') || null,
@@ -459,6 +493,23 @@ export const CustomTableHeader = TableHeader.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
+      cellBorders: {
+        default: null,
+        parseHTML: (element) => {
+          const raw = element.getAttribute('data-cell-borders');
+          if (!raw) return null;
+          try {
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : null;
+          } catch {
+            return null;
+          }
+        },
+        renderHTML: (attributes) => {
+          if (!attributes.cellBorders || typeof attributes.cellBorders !== 'object') return {};
+          return { 'data-cell-borders': JSON.stringify(attributes.cellBorders) };
+        },
+      },
       backgroundColor: {
         default: null,
         parseHTML: (element) => element.style.backgroundColor || element.getAttribute('data-background-color') || null,
@@ -2479,5 +2530,851 @@ export const ShapeBlock = Node.create({
         },
       };
     };
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 10. Non-Deleted Text Helper, Footnotes/Endnotes & Table of Contents
+// ---------------------------------------------------------------------------
+
+export function getNonDeletedText(node: PMNode): string {
+  let out = '';
+  node.descendants((child) => {
+    if (child.isText && child.text) {
+      if (!child.marks.some((m) => m.type.name === 'deletion')) {
+        out += child.text;
+      }
+      return true;
+    }
+    return true;
+  });
+  return out;
+}
+
+export function toLowerRoman(num: number): string {
+  let n = Math.max(1, Math.floor(Number(num) || 1));
+  const table: ReadonlyArray<[number, string]> = [
+    [1000, 'm'],
+    [900, 'cm'],
+    [500, 'd'],
+    [400, 'cd'],
+    [100, 'c'],
+    [90, 'xc'],
+    [50, 'l'],
+    [40, 'xl'],
+    [10, 'x'],
+    [9, 'ix'],
+    [5, 'v'],
+    [4, 'iv'],
+    [1, 'i'],
+  ];
+  let out = '';
+  for (const [val, sym] of table) {
+    while (n >= val) {
+      out += sym;
+      n -= val;
+    }
+  }
+  return out || 'i';
+}
+
+let _footnoteSeq = 1;
+function nextFootnoteId(kind: FootnoteKind): string {
+  const prefix = kind === 'endnote' ? 'en' : 'fn';
+  const id = `${prefix}-${Date.now().toString(36)}-${_footnoteSeq}`;
+  _footnoteSeq += 1;
+  return id;
+}
+
+function normalizeFootnoteKind(raw: unknown): FootnoteKind {
+  return String(raw || '').trim().toLowerCase() === 'endnote' ? 'endnote' : 'footnote';
+}
+
+export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): void {
+  if (typeof document === 'undefined' || !view || (view as unknown as { isDestroyed?: boolean }).isDestroyed) {
+    return;
+  }
+  const pageSheet = document.getElementById('page-sheet');
+  if (!pageSheet) return;
+
+  let panel = document.getElementById('footnotes-panel') as HTMLElement | null;
+  if (!panel) {
+    panel = document.createElement('section');
+    panel.id = 'footnotes-panel';
+    panel.className = 'footnotes-panel';
+    panel.setAttribute('aria-label', 'Footnotes and Endnotes');
+    const footerStrip = document.getElementById('page-footer-strip');
+    if (footerStrip && footerStrip.parentElement === pageSheet) {
+      pageSheet.insertBefore(panel, footerStrip);
+    } else {
+      pageSheet.appendChild(panel);
+    }
+  }
+
+  interface CollectedNote {
+    id: string;
+    number: number;
+    text: string;
+    kind: FootnoteKind;
+    pos: number;
+    nodeSize: number;
+  }
+
+  const footnotes: CollectedNote[] = [];
+  const endnotes: CollectedNote[] = [];
+
+  view.state.doc.descendants((node, pos) => {
+    if (node.type.name === 'footnote') {
+      const kind = normalizeFootnoteKind(node.attrs.kind);
+      const item: CollectedNote = {
+        id: String(node.attrs.id || ''),
+        number: Math.max(1, Number(node.attrs.number) || 1),
+        text: String(node.attrs.text || ''),
+        kind,
+        pos,
+        nodeSize: node.nodeSize,
+      };
+      if (kind === 'endnote') endnotes.push(item);
+      else footnotes.push(item);
+    }
+  });
+
+  if (footnotes.length === 0 && endnotes.length === 0) {
+    panel.hidden = true;
+    panel.innerHTML = '';
+    return;
+  }
+
+  panel.hidden = false;
+  panel.innerHTML = '';
+
+  const renderGroup = (title: string, items: CollectedNote[], kind: FootnoteKind) => {
+    if (items.length === 0) return;
+    const grp = document.createElement('div');
+    grp.className = 'footnotes-group';
+    grp.setAttribute('data-note-kind', kind);
+
+    const hdr = document.createElement('div');
+    hdr.className = 'footnotes-group-title';
+    hdr.textContent = title;
+    grp.appendChild(hdr);
+
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'footnote-entry';
+      row.setAttribute('data-footnote-id', item.id);
+      row.setAttribute('data-footnote-kind', item.kind);
+
+      const displayLabel = item.kind === 'endnote' ? toLowerRoman(item.number) : String(item.number);
+
+      const markerBtn = document.createElement('button');
+      markerBtn.type = 'button';
+      markerBtn.className = 'footnote-marker-btn';
+      markerBtn.textContent = `${displayLabel}.`;
+      markerBtn.title = 'Jump to reference in document';
+      markerBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if ((view as unknown as { isDestroyed?: boolean }).isDestroyed) return;
+        const targetNode = view.state.doc.nodeAt(item.pos);
+        if (targetNode && targetNode.type.name === 'footnote') {
+          const tr = view.state.tr.setSelection(NodeSelection.create(view.state.doc, item.pos)).scrollIntoView();
+          view.dispatch(tr);
+          view.focus();
+        }
+        const refEl = document.querySelector<HTMLElement>(
+          `.footnote-ref[data-footnote-id="${CSS.escape(item.id)}"]`
+        );
+        if (refEl) {
+          refEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          refEl.classList.add('footnote-flash');
+          window.setTimeout(() => refEl.classList.remove('footnote-flash'), 1200);
+        }
+      });
+      row.appendChild(markerBtn);
+
+      if (editFootnoteId && editFootnoteId === item.id) {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'footnote-inline-input';
+        input.value = item.text;
+        input.placeholder = item.kind === 'endnote' ? 'Enter endnote text...' : 'Enter footnote text...';
+
+        let committed = false;
+        const commit = () => {
+          if (committed) return;
+          committed = true;
+          const nextText = input.value.trim();
+          const curNode = view.state.doc.nodeAt(item.pos);
+          if (curNode && curNode.type.name === 'footnote') {
+            if (nextText !== String(curNode.attrs.text || '')) {
+              const tr = view.state.tr.setNodeMarkup(item.pos, undefined, {
+                ...curNode.attrs,
+                text: nextText,
+              });
+              view.dispatch(tr);
+            }
+          }
+          syncFootnotesPanel(view);
+          view.focus();
+        };
+
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            commit();
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            committed = true;
+            syncFootnotesPanel(view);
+            view.focus();
+          }
+        });
+        input.addEventListener('blur', () => {
+          commit();
+        });
+
+        row.appendChild(input);
+        window.requestAnimationFrame(() => {
+          input.focus();
+          input.select();
+        });
+      } else {
+        const textSpan = document.createElement('span');
+        textSpan.className = 'footnote-text';
+        if (item.text) {
+          textSpan.textContent = item.text;
+        } else {
+          textSpan.textContent = '(Click to edit note text)';
+          textSpan.classList.add('empty');
+        }
+        textSpan.title = 'Click to edit note text';
+        textSpan.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          syncFootnotesPanel(view, item.id);
+        });
+        textSpan.addEventListener('dblclick', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          syncFootnotesPanel(view, item.id);
+        });
+        row.appendChild(textSpan);
+      }
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'footnote-delete-btn';
+      delBtn.textContent = '×';
+      delBtn.title = 'Delete note';
+      delBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if ((view as unknown as { isDestroyed?: boolean }).isDestroyed) return;
+        const curNode = view.state.doc.nodeAt(item.pos);
+        if (curNode && curNode.type.name === 'footnote') {
+          const tr = view.state.tr.delete(item.pos, item.pos + curNode.nodeSize);
+          view.dispatch(tr);
+          view.focus();
+        }
+      });
+      row.appendChild(delBtn);
+
+      grp.appendChild(row);
+    }
+
+    panel.appendChild(grp);
+  };
+
+  renderGroup('Footnotes', footnotes, 'footnote');
+  renderGroup('Endnotes', endnotes, 'endnote');
+}
+
+export const Footnote = Node.create({
+  name: 'footnote',
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      id: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-footnote-id') || '',
+        renderHTML: () => ({}),
+      },
+      number: {
+        default: 1,
+        parseHTML: (el) => {
+          const n = parseInt(el.getAttribute('data-footnote-number') || '1', 10);
+          return Number.isFinite(n) && n > 0 ? n : 1;
+        },
+        renderHTML: () => ({}),
+      },
+      text: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-footnote-text') || el.getAttribute('title') || '',
+        renderHTML: () => ({}),
+      },
+      kind: {
+        default: 'footnote',
+        parseHTML: (el) => normalizeFootnoteKind(el.getAttribute('data-footnote-kind')),
+        renderHTML: () => ({}),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [
+      { tag: 'sup.footnote-ref[data-footnote-id]' },
+      { tag: 'sup[data-footnote-id]' },
+    ];
+  },
+
+  renderHTML({ node, HTMLAttributes }) {
+    const kind = normalizeFootnoteKind(node.attrs.kind);
+    const num = Math.max(1, Number(node.attrs.number) || 1);
+    const id = String(node.attrs.id || '');
+    const text = String(node.attrs.text || '');
+    const label = kind === 'endnote' ? toLowerRoman(num) : String(num);
+    return [
+      'sup',
+      mergeAttributes(HTMLAttributes, {
+        class: 'footnote-ref',
+        'data-footnote-id': id,
+        'data-footnote-kind': kind,
+        'data-footnote-number': String(num),
+        'data-footnote-text': text,
+        title: text || (kind === 'endnote' ? `Endnote ${label}` : `Footnote ${label}`),
+      }),
+      label,
+    ];
+  },
+
+  addCommands() {
+    return {
+      insertFootnote:
+        (attrs?: { text?: string; kind?: FootnoteKind; id?: string }) =>
+        ({ commands, editor }) => {
+          const kind = normalizeFootnoteKind(attrs?.kind);
+          const id = String(attrs?.id || '').trim() || nextFootnoteId(kind);
+          const hasExplicitText = attrs !== undefined && typeof attrs.text === 'string';
+          const text = hasExplicitText ? String(attrs.text) : kind === 'endnote' ? 'Endnote text' : 'Footnote text';
+          const ok = commands.insertContent({
+            type: this.name,
+            attrs: {
+              id,
+              number: 1,
+              text,
+              kind,
+            },
+          });
+          if (ok && !hasExplicitText) {
+            window.requestAnimationFrame(() => {
+              syncFootnotesPanel(editor.view, id);
+            });
+          }
+          return ok;
+        },
+      insertEndnote:
+        (attrs?: { text?: string; id?: string }) =>
+        ({ commands }) => {
+          return commands.insertFootnote({
+            ...attrs,
+            kind: 'endnote',
+          });
+        },
+      deleteFootnote:
+        (id?: string) =>
+        ({ state, tr, dispatch }) => {
+          const targetId = String(id || '').trim();
+          if (targetId) {
+            let deleted = false;
+            state.doc.descendants((node, pos) => {
+              if (!deleted && node.type.name === this.name && String(node.attrs.id || '') === targetId) {
+                tr.delete(pos, pos + node.nodeSize);
+                deleted = true;
+                return false;
+              }
+              return !deleted;
+            });
+            if (deleted && dispatch) dispatch(tr);
+            return deleted;
+          }
+          const sel = state.selection;
+          if (sel instanceof NodeSelection && sel.node.type.name === this.name) {
+            tr.delete(sel.from, sel.to);
+            if (dispatch) dispatch(tr);
+            return true;
+          }
+          const { $from } = sel;
+          if ($from.nodeBefore && $from.nodeBefore.type.name === this.name) {
+            tr.delete($from.pos - $from.nodeBefore.nodeSize, $from.pos);
+            if (dispatch) dispatch(tr);
+            return true;
+          }
+          if ($from.nodeAfter && $from.nodeAfter.type.name === this.name) {
+            tr.delete($from.pos, $from.pos + $from.nodeAfter.nodeSize);
+            if (dispatch) dispatch(tr);
+            return true;
+          }
+          return false;
+        },
+    };
+  },
+
+  addNodeView() {
+    return ({ node, editor }) => {
+      let currentNode = node;
+      const dom = document.createElement('sup');
+      dom.className = 'footnote-ref';
+      dom.contentEditable = 'false';
+
+      const sync = (n: PMNode) => {
+        const kind = normalizeFootnoteKind(n.attrs.kind);
+        const num = Math.max(1, Number(n.attrs.number) || 1);
+        const id = String(n.attrs.id || '');
+        const text = String(n.attrs.text || '');
+        const label = kind === 'endnote' ? toLowerRoman(num) : String(num);
+        dom.setAttribute('data-footnote-id', id);
+        dom.setAttribute('data-footnote-kind', kind);
+        dom.setAttribute('data-footnote-number', String(num));
+        dom.textContent = label;
+        dom.title = text || (kind === 'endnote' ? `Endnote ${label}` : `Footnote ${label}`);
+      };
+
+      sync(currentNode);
+
+      dom.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const id = String(currentNode.attrs.id || '');
+        if (!id) return;
+        const entryEl = document.querySelector<HTMLElement>(
+          `#footnotes-panel .footnote-entry[data-footnote-id="${CSS.escape(id)}"]`
+        );
+        if (entryEl) {
+          entryEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          entryEl.classList.add('footnote-flash');
+          window.setTimeout(() => entryEl.classList.remove('footnote-flash'), 1200);
+        }
+      });
+
+      dom.addEventListener('dblclick', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const id = String(currentNode.attrs.id || '');
+        if (id) {
+          syncFootnotesPanel(editor.view, id);
+        }
+      });
+
+      return {
+        dom,
+        update(updatedNode) {
+          if (updatedNode.type !== currentNode.type) return false;
+          currentNode = updatedNode;
+          sync(currentNode);
+          return true;
+        },
+        selectNode() {
+          dom.classList.add('ProseMirror-selectednode');
+        },
+        deselectNode() {
+          dom.classList.remove('ProseMirror-selectednode');
+        },
+        ignoreMutation() {
+          return true;
+        },
+      };
+    };
+  },
+});
+
+const footnoteNumberingPluginKey = new PluginKey('footnoteNumbering');
+
+export const FootnoteNumberingExtension = Extension.create({
+  name: 'footnoteNumbering',
+
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: footnoteNumberingPluginKey,
+        appendTransaction(transactions, _oldState, newState) {
+          if (_captionNumberingLocked) return null;
+          if (!transactions.some((tr) => tr.docChanged)) return null;
+
+          let fnCount = 0;
+          let enCount = 0;
+          const seenIds = new Set<string>();
+          const updates: Array<{ pos: number; attrs: Record<string, unknown> }> = [];
+
+          newState.doc.descendants((node, pos) => {
+            if (node.type.name === 'footnote') {
+              const kind = normalizeFootnoteKind(node.attrs.kind);
+              const nextNum = kind === 'endnote' ? ++enCount : ++fnCount;
+              let fid = String(node.attrs.id || '').trim();
+              if (!fid || seenIds.has(fid)) {
+                fid = nextFootnoteId(kind);
+              }
+              seenIds.add(fid);
+
+              if (
+                node.attrs.number !== nextNum ||
+                node.attrs.kind !== kind ||
+                node.attrs.id !== fid
+              ) {
+                updates.push({
+                  pos,
+                  attrs: {
+                    ...node.attrs,
+                    id: fid,
+                    number: nextNum,
+                    kind,
+                  },
+                });
+              }
+            }
+          });
+
+          if (updates.length === 0) return null;
+
+          const tr = newState.tr;
+          for (const u of updates) {
+            tr.setNodeMarkup(u.pos, undefined, u.attrs);
+          }
+          tr.setMeta('addToHistory', false);
+          return tr;
+        },
+        view(editorView) {
+          syncFootnotesPanel(editorView);
+          return {
+            update(view, prevState) {
+              if (!view.state.doc.eq(prevState.doc)) {
+                syncFootnotesPanel(view);
+              }
+            },
+          };
+        },
+      }),
+    ];
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 11. TocBlock & TocSyncExtension (Table of Contents)
+// ---------------------------------------------------------------------------
+
+export function collectTocEntries(doc: PMNode, maxLevel = 3): TocEntry[] {
+  const cap = Math.max(1, Math.min(6, Math.round(Number(maxLevel) || 3)));
+  const entries: TocEntry[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name === 'heading') {
+      const level = Math.max(1, Math.min(6, Number(node.attrs.level || 1)));
+      if (level <= cap) {
+        const rawText = node.textContent.trim();
+        const cleanText = getNonDeletedText(node).trim();
+        if (rawText && !cleanText) {
+          return true;
+        }
+        entries.push({
+          level,
+          text: cleanText || `(Heading ${level})`,
+          pos,
+        });
+      }
+    }
+    return true;
+  });
+  return entries;
+}
+
+function tocEntriesEqual(a: unknown, b: TocEntry[]): boolean {
+  if (!Array.isArray(a) || a.length !== b.length) return false;
+  for (let i = 0; i < b.length; i += 1) {
+    const left = a[i] as Record<string, unknown> | undefined;
+    const right = b[i];
+    if (
+      !left ||
+      Number(left.level) !== right.level ||
+      String(left.text || '') !== right.text ||
+      Number(left.pos) !== right.pos
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const TocBlock = Node.create({
+  name: 'tocBlock',
+  group: 'block',
+  atom: true,
+  draggable: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      title: {
+        default: 'Table of Contents',
+        parseHTML: (el) => el.getAttribute('data-toc-title') || 'Table of Contents',
+        renderHTML: () => ({}),
+      },
+      maxLevel: {
+        default: 3,
+        parseHTML: (el) => {
+          const n = parseInt(el.getAttribute('data-toc-max-level') || '3', 10);
+          return Number.isFinite(n) && n >= 1 && n <= 6 ? n : 3;
+        },
+        renderHTML: () => ({}),
+      },
+      entries: {
+        default: [],
+        parseHTML: (el) => {
+          const raw = el.getAttribute('data-toc-entries');
+          if (!raw) return [];
+          try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+          } catch {
+            return [];
+          }
+        },
+        renderHTML: () => ({}),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'div.doc-toc-block[data-toc-block]' }, { tag: 'div[data-toc-block]' }];
+  },
+
+  renderHTML({ node, HTMLAttributes }) {
+    const title = String(node.attrs.title || 'Table of Contents');
+    const maxLevel = Math.max(1, Math.min(6, Number(node.attrs.maxLevel) || 3));
+    const entries = Array.isArray(node.attrs.entries) ? node.attrs.entries : [];
+    return [
+      'div',
+      mergeAttributes(HTMLAttributes, {
+        class: 'doc-toc-block',
+        'data-toc-block': 'true',
+        'data-toc-title': title,
+        'data-toc-max-level': String(maxLevel),
+        'data-toc-entries': JSON.stringify(entries),
+        contenteditable: 'false',
+      }),
+    ];
+  },
+
+  addCommands() {
+    return {
+      insertToc:
+        (attrs?: { title?: string; maxLevel?: number }) =>
+        ({ state, commands }) => {
+          const title = String(attrs?.title || 'Table of Contents').trim() || 'Table of Contents';
+          const maxLevel = Math.max(1, Math.min(6, Number(attrs?.maxLevel) || 3));
+          const entries = collectTocEntries(state.doc, maxLevel);
+          return commands.insertContent({
+            type: this.name,
+            attrs: {
+              title,
+              maxLevel,
+              entries,
+            },
+          });
+        },
+      updateToc:
+        () =>
+        ({ state, tr, dispatch }) => {
+          let found = false;
+          let changed = false;
+          state.doc.descendants((node, pos) => {
+            if (node.type.name === this.name) {
+              found = true;
+              const maxLevel = Math.max(1, Math.min(6, Number(node.attrs.maxLevel) || 3));
+              const entries = collectTocEntries(state.doc, maxLevel);
+              if (!tocEntriesEqual(node.attrs.entries, entries)) {
+                tr.setNodeMarkup(pos, undefined, {
+                  ...node.attrs,
+                  maxLevel,
+                  entries,
+                });
+                changed = true;
+              }
+            }
+          });
+          if (changed && dispatch) {
+            dispatch(tr);
+          }
+          return found;
+        },
+    };
+  },
+
+  addNodeView() {
+    return ({ node, editor }) => {
+      let currentNode = node;
+
+      const dom = document.createElement('div');
+      dom.className = 'doc-toc-block';
+      dom.contentEditable = 'false';
+      dom.setAttribute('data-toc-block', 'true');
+
+      const header = document.createElement('div');
+      header.className = 'toc-header';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'toc-title';
+
+      const refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.className = 'toc-refresh-btn';
+      refreshBtn.textContent = 'Refresh';
+      refreshBtn.title = 'Refresh Table of Contents';
+      refreshBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        editor.commands.updateToc();
+      });
+
+      header.appendChild(titleEl);
+      header.appendChild(refreshBtn);
+
+      const listEl = document.createElement('div');
+      listEl.className = 'toc-entries';
+
+      dom.appendChild(header);
+      dom.appendChild(listEl);
+
+      const sync = (n: PMNode) => {
+        const title = String(n.attrs.title || 'Table of Contents');
+        const maxLevel = Math.max(1, Math.min(6, Number(n.attrs.maxLevel) || 3));
+        const entries: TocEntry[] = Array.isArray(n.attrs.entries) ? n.attrs.entries : [];
+
+        dom.setAttribute('data-toc-title', title);
+        dom.setAttribute('data-toc-max-level', String(maxLevel));
+        titleEl.textContent = title;
+
+        listEl.innerHTML = '';
+        if (entries.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'toc-empty';
+          empty.textContent = `No headings (H1–H${maxLevel}) found in document.`;
+          listEl.appendChild(empty);
+          return;
+        }
+
+        for (const entry of entries) {
+          const lvl = Math.max(1, Math.min(6, Number(entry.level) || 1));
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'toc-entry-row';
+          row.setAttribute('data-toc-level', String(lvl));
+          row.style.paddingLeft = `${(lvl - 1) * 16 + 8}px`;
+
+          const lvlBadge = document.createElement('span');
+          lvlBadge.className = 'toc-entry-level';
+          lvlBadge.textContent = `H${lvl}`;
+
+          const textSpan = document.createElement('span');
+          textSpan.className = 'toc-entry-text';
+          textSpan.textContent = String(entry.text || `(Heading ${lvl})`);
+
+          row.appendChild(lvlBadge);
+          row.appendChild(textSpan);
+          row.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const { doc } = editor.view.state;
+            const targetPos = Math.max(0, Math.min(doc.content.size, Number(entry.pos) + 1));
+            try {
+              const $pos = doc.resolve(targetPos);
+              const tr = editor.view.state.tr.setSelection(TextSelection.near($pos)).scrollIntoView();
+              editor.view.dispatch(tr);
+              editor.view.focus();
+            } catch {
+              // Ignore invalid pos
+            }
+            const domTarget = editor.view.nodeDOM(Number(entry.pos)) as HTMLElement | null;
+            domTarget?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          });
+
+          listEl.appendChild(row);
+        }
+      };
+
+      sync(currentNode);
+
+      return {
+        dom,
+        update(updatedNode) {
+          if (updatedNode.type !== currentNode.type) return false;
+          currentNode = updatedNode;
+          sync(currentNode);
+          return true;
+        },
+        selectNode() {
+          dom.classList.add('ProseMirror-selectednode');
+        },
+        deselectNode() {
+          dom.classList.remove('ProseMirror-selectednode');
+        },
+        ignoreMutation() {
+          return true;
+        },
+        stopEvent(ev: Event) {
+          const target = ev.target as HTMLElement | null;
+          if (target?.closest?.('.toc-refresh-btn, .toc-entry-row')) return true;
+          return false;
+        },
+      };
+    };
+  },
+});
+
+const tocSyncPluginKey = new PluginKey('tocSync');
+
+export const TocSyncExtension = Extension.create({
+  name: 'tocSync',
+
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: tocSyncPluginKey,
+        appendTransaction(transactions, _oldState, newState) {
+          if (_captionNumberingLocked) return null;
+          if (!transactions.some((tr) => tr.docChanged)) return null;
+
+          const updates: Array<{ pos: number; attrs: Record<string, unknown> }> = [];
+          newState.doc.descendants((node, pos) => {
+            if (node.type.name === 'tocBlock') {
+              const maxLevel = Math.max(1, Math.min(6, Number(node.attrs.maxLevel) || 3));
+              const entries = collectTocEntries(newState.doc, maxLevel);
+              if (!tocEntriesEqual(node.attrs.entries, entries)) {
+                updates.push({
+                  pos,
+                  attrs: {
+                    ...node.attrs,
+                    maxLevel,
+                    entries,
+                  },
+                });
+              }
+            }
+            return true;
+          });
+
+          if (updates.length === 0) return null;
+
+          const tr = newState.tr;
+          for (const u of updates) {
+            tr.setNodeMarkup(u.pos, undefined, u.attrs);
+          }
+          tr.setMeta('addToHistory', false);
+          return tr;
+        },
+      }),
+    ];
   },
 });

@@ -1693,6 +1693,278 @@ body[data-theme='dark'] .sheet-break-band {
 }
 
 /* -------------------------------------------------------------------------
+   Different First Page Header/Footer Preview
+   ------------------------------------------------------------------------- */
+
+#page-sheet[data-different-first-page='true'] #page-header-strip {
+  position: relative;
+}
+
+#page-sheet[data-different-first-page='true'] #page-header-strip::after {
+  content: 'First Page (Different Header/Footer)';
+  font-size: 7.5pt;
+  color: var(--page-muted);
+  opacity: 0.72;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 999px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+#page-sheet[data-different-first-page='true'] #page-header:not(:focus),
+#page-sheet[data-different-first-page='true'][data-single-page='true'] #page-footer:not(:focus) {
+  opacity: 0.25;
+}
+
+/* -------------------------------------------------------------------------
+   Footnotes & Endnotes (Inline Refs + Bottom Sheet Panel)
+   ------------------------------------------------------------------------- */
+
+.ProseMirror sup.footnote-ref {
+  display: inline-block;
+  padding: 0 3px;
+  margin-left: 1px;
+  border-radius: 3px;
+  font-size: 0.75em;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--accent);
+  background: var(--accent-soft);
+  cursor: pointer;
+  user-select: none;
+  vertical-align: super;
+  transition: box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.ProseMirror sup.footnote-ref:hover,
+.ProseMirror sup.footnote-ref.ProseMirror-selectednode {
+  outline: 1px solid var(--accent);
+}
+
+.ProseMirror sup.footnote-ref.footnote-flash,
+#footnotes-panel .footnote-entry.footnote-flash {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-radius: 4px;
+}
+
+#footnotes-panel {
+  margin: 8px var(--page-pad-right, var(--page-pad-x)) 10px var(--page-pad-left, var(--page-pad-x));
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--page-fg);
+  font-size: 9.2pt;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#footnotes-panel[hidden] {
+  display: none !important;
+}
+
+.footnotes-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.footnotes-group-title {
+  font-size: 8pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--page-muted);
+  margin-bottom: 2px;
+}
+
+.footnote-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.footnote-entry:hover {
+  background: var(--blockquote-bg);
+}
+
+.footnote-marker-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 9pt;
+  padding: 0 3px;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.footnote-marker-btn:hover {
+  text-decoration: underline;
+}
+
+.footnote-text {
+  flex: 1 1 auto;
+  cursor: text;
+  color: var(--page-fg);
+  word-break: break-word;
+}
+
+.footnote-text.empty {
+  color: var(--page-muted);
+  font-style: italic;
+}
+
+.footnote-inline-input {
+  flex: 1 1 auto;
+  min-width: 120px;
+  font: inherit;
+  font-size: 9.2pt;
+  color: var(--page-fg);
+  background: var(--page-bg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 2px 6px;
+  outline: none;
+}
+
+.footnote-delete-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--page-muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 4px;
+  border-radius: 3px;
+  cursor: pointer;
+  opacity: 0;
+  flex: 0 0 auto;
+}
+
+.footnote-entry:hover .footnote-delete-btn,
+.footnote-delete-btn:focus {
+  opacity: 0.85;
+}
+
+.footnote-delete-btn:hover {
+  color: var(--tc-del-line);
+  background: var(--tc-del-bg);
+  opacity: 1;
+}
+
+/* -------------------------------------------------------------------------
+   Table of Contents (TocBlock)
+   ------------------------------------------------------------------------- */
+
+.ProseMirror .doc-toc-block {
+  margin: 10pt 0;
+  padding: 10px 14px;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--blockquote-bg);
+  user-select: none;
+}
+
+.ProseMirror .doc-toc-block.ProseMirror-selectednode {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.toc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.toc-title {
+  font-weight: 700;
+  font-size: 11.5pt;
+  color: var(--page-fg);
+}
+
+.toc-refresh-btn {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--page-bg);
+  color: var(--accent);
+  font-size: 8.5pt;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.toc-refresh-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.toc-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toc-entry-row {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--page-fg);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  padding-right: 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: var(--editor-font);
+  font-size: 9.8pt;
+}
+
+.toc-entry-row:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.toc-entry-level {
+  flex: 0 0 auto;
+  font-size: 7.5pt;
+  font-weight: 700;
+  color: var(--page-muted);
+  opacity: 0.75;
+  min-width: 18px;
+}
+
+.toc-entry-text {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toc-empty {
+  font-size: 9.2pt;
+  color: var(--page-muted);
+  font-style: italic;
+  padding: 4px 2px;
+}
+
+/* -------------------------------------------------------------------------
    Print Media Rules
    ------------------------------------------------------------------------- */
 
@@ -1768,6 +2040,8 @@ body[data-theme='dark'] .sheet-break-band {
   .resize-handle,
   .image-drag-grip,
   .image-size-badge,
+  .toc-refresh-btn,
+  .footnote-delete-btn,
   .page-break-badge,
   .section-break-badge,
   .sheet-break-band,
