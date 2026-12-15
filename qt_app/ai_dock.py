@@ -64,6 +64,7 @@ from ai_chat import (  # noqa: E402
     AISettings,
     AgyClient,
     AnthropicClient,
+    CLI_PROVIDER_PRESETS,
     ChatHistoryManager,
     ChatMessage,
     CliClient,
@@ -75,11 +76,16 @@ from ai_chat import (  # noqa: E402
     LLMClient,
     OllamaClient,
     PIL_AVAILABLE,
+    _normalize_ollama_url,
+    discover_ai_providers,
     find_antigravity_cli_command,
+    find_codex_cli_command,
     get_ai_settings,
     get_chat_history_manager,
     get_llm_client,
+    launch_cli_auth_window,
     list_antigravity_models,
+    probe_ollama_server,
 )
 
 try:
@@ -342,12 +348,21 @@ class AISettingsQtDialog(QDialog):
         self.agy_path_edit.setPlaceholderText("Auto-detect agy CLI or specify path")
         agy_browse_btn = QPushButton("Browse…")
         agy_browse_btn.clicked.connect(self._browse_agy_path)
+        agy_detect_btn = QPushButton("Auto-Detect")
+        agy_detect_btn.clicked.connect(self._auto_detect_agy)
         agy_path_row.addWidget(self.agy_path_edit, 1)
         agy_path_row.addWidget(agy_browse_btn)
+        agy_path_row.addWidget(agy_detect_btn)
         agy_form.addRow("AGY CLI Path:", agy_path_row)
+        agy_effort_row = QHBoxLayout()
         self.agy_effort_combo = QComboBox()
         self.agy_effort_combo.addItems(AISettings.AGY_EFFORTS)
-        agy_form.addRow("Reasoning Effort:", self.agy_effort_combo)
+        agy_signin_btn = QPushButton("Sign In…")
+        agy_signin_btn.setToolTip("Launch AGY CLI sign-in in a terminal window")
+        agy_signin_btn.clicked.connect(self._sign_in_agy)
+        agy_effort_row.addWidget(self.agy_effort_combo, 1)
+        agy_effort_row.addWidget(agy_signin_btn)
+        agy_form.addRow("Reasoning Effort:", agy_effort_row)
         self.cred_stack.addWidget(agy_w)
 
         # 1: anthropic
@@ -356,6 +371,10 @@ class AISettingsQtDialog(QDialog):
         anth_form.setContentsMargins(0, 0, 0, 0)
         self.anthropic_key_edit, anth_row = self._make_secret_row("sk-ant-...")
         anth_form.addRow("Anthropic API Key:", anth_row)
+        self.anthropic_env_hint = QLabel("")
+        self.anthropic_env_hint.setObjectName("MutedHint")
+        self.anthropic_env_hint.setWordWrap(True)
+        anth_form.addRow("", self.anthropic_env_hint)
         self.cred_stack.addWidget(anth_w)
 
         # 2: gemini
@@ -364,6 +383,10 @@ class AISettingsQtDialog(QDialog):
         gem_form.setContentsMargins(0, 0, 0, 0)
         self.gemini_key_edit, gem_row = self._make_secret_row("AIza...")
         gem_form.addRow("Gemini API Key:", gem_row)
+        self.gemini_env_hint = QLabel("")
+        self.gemini_env_hint.setObjectName("MutedHint")
+        self.gemini_env_hint.setWordWrap(True)
+        gem_form.addRow("", self.gemini_env_hint)
         self.cred_stack.addWidget(gem_w)
 
         # 3: deepseek
@@ -372,39 +395,109 @@ class AISettingsQtDialog(QDialog):
         ds_form.setContentsMargins(0, 0, 0, 0)
         self.deepseek_key_edit, ds_row = self._make_secret_row("sk-...")
         ds_form.addRow("DeepSeek API Key:", ds_row)
+        self.deepseek_env_hint = QLabel("")
+        self.deepseek_env_hint.setObjectName("MutedHint")
+        self.deepseek_env_hint.setWordWrap(True)
+        ds_form.addRow("", self.deepseek_env_hint)
         self.cred_stack.addWidget(ds_w)
 
         # 4: ollama
         ol_w = QWidget()
         ol_form = QFormLayout(ol_w)
         ol_form.setContentsMargins(0, 0, 0, 0)
+        ol_row = QHBoxLayout()
         self.ollama_url_edit = QLineEdit()
         self.ollama_url_edit.setPlaceholderText("http://localhost:11434")
-        ol_form.addRow("Ollama URL:", self.ollama_url_edit)
+        ol_detect_btn = QPushButton("Detect Local Server")
+        ol_detect_btn.clicked.connect(self._detect_ollama_server)
+        ol_row.addWidget(self.ollama_url_edit, 1)
+        ol_row.addWidget(ol_detect_btn)
+        ol_form.addRow("Ollama URL:", ol_row)
+        self.ollama_env_hint = QLabel("")
+        self.ollama_env_hint.setObjectName("MutedHint")
+        self.ollama_env_hint.setWordWrap(True)
+        ol_form.addRow("", self.ollama_env_hint)
         self.cred_stack.addWidget(ol_w)
 
         # 5: cli
         cli_w = QWidget()
         cli_form = QFormLayout(cli_w)
         cli_form.setContentsMargins(0, 0, 0, 0)
+        self.cli_preset_combo = QComboBox()
+        self.cli_preset_combo.addItem("Custom...", userData=None)
+        for preset in CLI_PROVIDER_PRESETS:
+            self.cli_preset_combo.addItem(str(preset["name"]), userData=preset)
+        self.cli_preset_combo.currentIndexChanged.connect(self._on_cli_preset_selected)
+        cli_form.addRow("Preset:", self.cli_preset_combo)
+
+        cli_cmd_row = QHBoxLayout()
         self.cli_cmd_edit = QLineEdit()
-        self.cli_cmd_edit.setPlaceholderText("e.g. claude, gemini, or gh copilot chat")
-        cli_form.addRow("CLI Command:", self.cli_cmd_edit)
+        self.cli_cmd_edit.setPlaceholderText("e.g. claude -p {prompt_stdin}, or gh copilot chat")
+        cli_browse_btn = QPushButton("Browse…")
+        cli_browse_btn.clicked.connect(self._browse_cli_path)
+        self.cli_scan_btn = QPushButton("Scan Installed CLIs")
+        self.cli_scan_btn.clicked.connect(self._scan_installed_clis)
+        cli_cmd_row.addWidget(self.cli_cmd_edit, 1)
+        cli_cmd_row.addWidget(cli_browse_btn)
+        cli_cmd_row.addWidget(self.cli_scan_btn)
+        cli_form.addRow("CLI Command:", cli_cmd_row)
+
+        self.cli_mode_combo = QComboBox()
+        self.cli_mode_combo.addItem("Auto (detect placeholders)", userData="auto")
+        self.cli_mode_combo.addItem("One-shot (Recommended)", userData="oneshot")
+        self.cli_mode_combo.addItem("Interactive Terminal", userData="interactive")
+        cli_form.addRow("Execution Mode:", self.cli_mode_combo)
+
+        cli_help = QLabel(
+            "Tips: Use plain command names (resolved automatically from PATH, npm, Homebrew, or ~/.local/bin). "
+            "Use {prompt_stdin}, {prompt}, or {model} placeholders for non-interactive one-shot mode, "
+            "or choose Interactive Terminal for persistent TUI sessions. "
+            "Shell operators (& | ; < > ` $) are blocked for security. "
+            "Click Test Connection to verify the executable and mode."
+        )
+        cli_help.setObjectName("MutedHint")
+        cli_help.setWordWrap(True)
+        cli_help.setStyleSheet("padding: 6px 8px; border: 1px solid palette(mid); border-radius: 4px;")
+        cli_form.addRow("", cli_help)
         self.cred_stack.addWidget(cli_w)
 
+        # 6: openai
         oa_w = QWidget()
         oa_form = QFormLayout(oa_w)
+        oa_form.setContentsMargins(0, 0, 0, 0)
         self.openai_key_edit, row = self._make_secret_row("Or set OPENAI_API_KEY")
         oa_form.addRow("OpenAI API key:", row)
+        self.openai_env_hint = QLabel("")
+        self.openai_env_hint.setObjectName("MutedHint")
+        self.openai_env_hint.setWordWrap(True)
+        oa_form.addRow("", self.openai_env_hint)
         oa_form.addRow(QLabel("API billing applies. Output is capped at 16,384 tokens."))
         self.cred_stack.addWidget(oa_w)
+
+        # 7: codex
+        codex_w = QWidget()
+        codex_form = QFormLayout(codex_w)
+        codex_form.setContentsMargins(0, 0, 0, 0)
+        codex_path_row = QHBoxLayout()
+        self.codex_path_edit = QLineEdit()
+        self.codex_path_edit.setPlaceholderText("Auto-detect from PATH / npm / Homebrew")
+        codex_browse_btn = QPushButton("Browse…")
+        codex_browse_btn.clicked.connect(self._browse_codex_path)
+        codex_detect_btn = QPushButton("Auto-Detect")
+        codex_detect_btn.clicked.connect(self._auto_detect_codex)
+        codex_path_row.addWidget(self.codex_path_edit, 1)
+        codex_path_row.addWidget(codex_browse_btn)
+        codex_path_row.addWidget(codex_detect_btn)
+        codex_form.addRow("Codex CLI Path:", codex_path_row)
         codex_help = QLabel(
-            "Uses the signed-in Codex CLI on PATH. Run codex login first. "
+            "Uses the signed-in Codex CLI. Run codex login first. "
             "Each request runs in a temporary folder in read-only mode. "
             "Included content goes to Codex. The final answer appears when ready."
         )
         codex_help.setWordWrap(True)
-        self.cred_stack.addWidget(codex_help)
+        codex_help.setObjectName("MutedHint")
+        codex_form.addRow("", codex_help)
+        self.cred_stack.addWidget(codex_w)
 
         self._provider_stack_index = {
             "openai": 6,
@@ -609,10 +702,25 @@ class AISettingsQtDialog(QDialog):
         self.openai_key_edit.setText(s.get("openai_api_key", ""))
         self.ollama_url_edit.setText(s.ollama_url or "http://localhost:11434")
         self.agy_path_edit.setText(s.agy_path or "")
+        self.codex_path_edit.setText(s.codex_cli_path or "")
         effort_idx = self.agy_effort_combo.findText(s.agy_effort or "low")
         self.agy_effort_combo.setCurrentIndex(effort_idx if effort_idx >= 0 else 0)
         self.cli_cmd_edit.setText(s.cli_command or "")
+        mode_idx = self.cli_mode_combo.findData(s.cli_mode or "auto")
+        self.cli_mode_combo.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
 
+        self.cli_preset_combo.blockSignals(True)
+        matched_preset = 0
+        cur_cmd = (s.cli_command or "").strip()
+        for i in range(1, self.cli_preset_combo.count()):
+            pdata = self.cli_preset_combo.itemData(i)
+            if isinstance(pdata, dict) and pdata.get("command") == cur_cmd:
+                matched_preset = i
+                break
+        self.cli_preset_combo.setCurrentIndex(matched_preset)
+        self.cli_preset_combo.blockSignals(False)
+
+        self._update_env_hints()
         self._on_provider_changed()
 
         active_model = s.agy_model if prov == "agy" else s.model
@@ -864,10 +972,146 @@ class AISettingsQtDialog(QDialog):
         defaults = AISettings.DEFAULT_SETTINGS.get("context_menu_actions", [])
         self._load_context_actions([dict(a) for a in defaults])
 
+    def _update_env_hints(self) -> None:
+        hints = [
+            (
+                self.anthropic_env_hint,
+                ["ANTHROPIC_API_KEY"],
+                "Environment variable ANTHROPIC_API_KEY detected (used if field is blank).",
+            ),
+            (
+                self.gemini_env_hint,
+                ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                "Environment variable {var} detected (used if field is blank).",
+            ),
+            (
+                self.deepseek_env_hint,
+                ["DEEPSEEK_API_KEY"],
+                "Environment variable DEEPSEEK_API_KEY detected (used if field is blank).",
+            ),
+            (
+                self.openai_env_hint,
+                ["OPENAI_API_KEY"],
+                "Environment variable OPENAI_API_KEY detected (used if field is blank).",
+            ),
+            (
+                self.ollama_env_hint,
+                ["OLLAMA_HOST"],
+                "Environment variable OLLAMA_HOST detected: {val}",
+            ),
+        ]
+        for lbl, env_names, tmpl in hints:
+            found_var = ""
+            found_val = ""
+            for ev in env_names:
+                v = os.getenv(ev, "").strip()
+                if v:
+                    found_var = ev
+                    found_val = v
+                    break
+            if found_var:
+                lbl.setText(tmpl.format(var=found_var, val=found_val))
+                lbl.setVisible(True)
+            else:
+                lbl.setText("")
+                lbl.setVisible(False)
+
     def _browse_agy_path(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select AGY CLI Executable")
         if path:
             self.agy_path_edit.setText(path)
+
+    def _auto_detect_agy(self) -> None:
+        found = find_antigravity_cli_command(refresh=True)
+        if found:
+            self.agy_path_edit.setText(found)
+            self.conn_status_lbl.setText(f"Detected AGY CLI: {found}")
+        else:
+            self.conn_status_lbl.setText("AGY CLI was not found on PATH or standard directories.")
+
+    def _sign_in_agy(self) -> None:
+        ok, msg = launch_cli_auth_window()
+        self.conn_status_lbl.setText(("OK: " if ok else "Failed: ") + str(msg))
+
+    def _browse_codex_path(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Select Codex CLI Executable")
+        if path:
+            self.codex_path_edit.setText(path)
+
+    def _auto_detect_codex(self) -> None:
+        found = find_codex_cli_command(self.codex_path_edit.text().strip())
+        if found:
+            self.codex_path_edit.setText(found)
+            self.conn_status_lbl.setText(f"Detected Codex CLI: {found}")
+        else:
+            self.conn_status_lbl.setText("Codex CLI was not found on PATH or standard directories.")
+
+    def _detect_ollama_server(self) -> None:
+        raw_url = self.ollama_url_edit.text().strip()
+        ok, models, msg = probe_ollama_server(raw_url)
+        normalized = _normalize_ollama_url(raw_url)
+        if not raw_url or ok:
+            self.ollama_url_edit.setText(normalized)
+        if ok and models:
+            self.settings.set("cached_ollama_models", models)
+            if self._current_provider() == "ollama":
+                cur = self.model_combo.currentText().strip()
+                self.model_combo.clear()
+                self.model_combo.addItems(models)
+                if cur in models:
+                    self.model_combo.setCurrentText(cur)
+        self.conn_status_lbl.setText(("OK: " if ok else "Failed: ") + msg)
+
+    def _on_cli_preset_selected(self, index: int) -> None:
+        pdata = self.cli_preset_combo.itemData(index)
+        if not isinstance(pdata, dict):
+            return
+        self.cli_cmd_edit.setText(str(pdata.get("command", "")))
+        mode = str(pdata.get("mode", "auto"))
+        mode_idx = self.cli_mode_combo.findData(mode)
+        if mode_idx >= 0:
+            self.cli_mode_combo.setCurrentIndex(mode_idx)
+
+    def _browse_cli_path(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Select CLI Executable")
+        if path:
+            quoted = f'"{path}"' if " " in path else path
+            self.cli_cmd_edit.setText(quoted)
+
+    def _scan_installed_clis(self) -> None:
+        info = discover_ai_providers(self.settings, probe_network=False)
+        cli_tools = info.get("cli_tools", {}) or {}
+        found_tools = [(name, meta) for name, meta in cli_tools.items() if meta.get("available")]
+        if found_tools:
+            names_str = ", ".join(name for name, _ in found_tools)
+            self.conn_status_lbl.setText(f"Found {len(found_tools)} CLI tool(s): {names_str}")
+        else:
+            self.conn_status_lbl.setText("No common AI CLI tools detected on PATH or standard dirs.")
+
+        preset_by_bin: Dict[str, Dict[str, Any]] = {}
+        for preset in CLI_PROVIDER_PRESETS:
+            for b in preset.get("bins", []):
+                preset_by_bin.setdefault(b, preset)
+
+        menu = QMenu(self)
+        for name, meta in cli_tools.items():
+            avail = bool(meta.get("available"))
+            path = str(meta.get("path", "") or "")
+            label = f"✓ {name}  ({path})" if avail else f"✗ {name}  (not found)"
+            act = menu.addAction(label)
+            act.setEnabled(avail)
+            if avail:
+                def _apply(_checked: bool = False, tool_name: str = name) -> None:
+                    preset = preset_by_bin.get(tool_name)
+                    if preset:
+                        self.cli_cmd_edit.setText(str(preset["command"]))
+                        m_idx = self.cli_mode_combo.findData(preset.get("mode", "auto"))
+                        if m_idx >= 0:
+                            self.cli_mode_combo.setCurrentIndex(m_idx)
+                    else:
+                        self.cli_cmd_edit.setText(tool_name)
+                act.triggered.connect(_apply)
+        menu.exec(self.cli_scan_btn.mapToGlobal(self.cli_scan_btn.rect().bottomLeft()))
 
     def _build_temp_client(self) -> Optional[LLMClient]:
         prov = self._current_provider()
@@ -883,14 +1127,15 @@ class AISettingsQtDialog(QDialog):
         if prov == "openai":
             return ResponsesClient(self.openai_key_edit.text().strip())
         if prov == "codex":
-            return CodexClient()
+            return CodexClient(cli_path=self.codex_path_edit.text().strip())
         if prov == "deepseek":
             return DeepSeekClient(self.deepseek_key_edit.text().strip())
         if prov == "ollama":
             return OllamaClient(self.ollama_url_edit.text().strip() or "http://localhost:11434")
         if prov == "cli":
             cmd = self.cli_cmd_edit.text().strip()
-            return CliClient(cmd) if cmd else None
+            mode = str(self.cli_mode_combo.currentData() or "auto")
+            return CliClient(cmd, cli_mode=mode, timeout=self.settings.cli_timeout) if cmd else None
         return None
 
     def _refresh_models(self) -> None:
@@ -940,8 +1185,10 @@ class AISettingsQtDialog(QDialog):
         s.set("openai_api_key", self.openai_key_edit.text().strip())
         s.ollama_url = self.ollama_url_edit.text().strip() or "http://localhost:11434"
         s.agy_path = self.agy_path_edit.text().strip()
+        s.codex_cli_path = self.codex_path_edit.text().strip()
         s.agy_effort = self.agy_effort_combo.currentText() or "low"
         s.cli_command = self.cli_cmd_edit.text().strip()
+        s.cli_mode = str(self.cli_mode_combo.currentData() or "auto")
 
         chosen_model = self.model_combo.currentText().strip()
         if prov == "agy":
@@ -1648,6 +1895,7 @@ class AIChatDock(QDockWidget):
             isinstance(self.llm_client, CliClient)
             and isinstance(new_client, CliClient)
             and self.llm_client.command == new_client.command
+            and self.llm_client.cli_mode == new_client.cli_mode
             and self.llm_client._is_alive()
         ):
             return

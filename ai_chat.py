@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import codecs
 import base64
 import hashlib
 import sys
@@ -21,6 +22,8 @@ import queue
 import time
 import difflib
 import webbrowser
+import urllib.request
+import urllib.error
 from urllib.parse import urlparse
 from contextlib import contextmanager
 from functools import lru_cache
@@ -273,6 +276,170 @@ def _dpapi_unprotect(stored: str) -> str:
         return ''
 
 
+def _platform_cli_search_dirs() -> List[Path]:
+    """Return existing standard platform directories where CLI tools may live."""
+    dirs: List[Path] = []
+    home = Path.home()
+    if sys.platform == 'win32':
+        local_app = Path(os.environ.get('LOCALAPPDATA') or (home / 'AppData' / 'Local'))
+        roaming_app = Path(os.environ.get('APPDATA') or (home / 'AppData' / 'Roaming'))
+        user_prof = Path(os.environ.get('USERPROFILE') or home)
+        prog_files = Path(os.environ.get('ProgramFiles') or r'C:\Program Files')
+        raw_dirs = [
+            local_app / 'agy' / 'bin',
+            roaming_app / 'npm',
+            user_prof / '.local' / 'bin',
+            user_prof / 'scoop' / 'shims',
+            prog_files / 'nodejs',
+            local_app / 'Programs' / 'Ollama',
+        ]
+    elif sys.platform == 'darwin':
+        raw_dirs = [
+            Path('/opt/homebrew/bin'),
+            Path('/usr/local/bin'),
+            home / '.local' / 'bin',
+            home / '.npm-global' / 'bin',
+        ]
+        nvm_dir = home / '.nvm' / 'versions' / 'node'
+        if nvm_dir.is_dir():
+            raw_dirs.extend(sorted(nvm_dir.glob('*/bin'), reverse=True))
+    else:
+        raw_dirs = [
+            home / '.local' / 'bin',
+            Path('/usr/local/bin'),
+            Path('/usr/bin'),
+            home / '.npm-global' / 'bin',
+            Path('/snap/bin'),
+        ]
+        nvm_dir = home / '.nvm' / 'versions' / 'node'
+        if nvm_dir.is_dir():
+            raw_dirs.extend(sorted(nvm_dir.glob('*/bin'), reverse=True))
+
+    seen = set()
+    for d in raw_dirs:
+        try:
+            key = str(d)
+            if key not in seen and d.is_dir():
+                seen.add(key)
+                dirs.append(d)
+        except OSError:
+            continue
+    return dirs
+
+
+def find_cli_executable(
+    names: List[str],
+    env_vars: Tuple[str, ...] = (),
+    extra_paths: Optional[List[str]] = None,
+    *,
+    exclude_basenames: Tuple[str, ...] = (),
+) -> str:
+    """Locate a CLI executable across explicit paths, env vars, PATH, and standard platform dirs."""
+    excluded = {e.strip().lower() for e in exclude_basenames if e and e.strip()}
+
+    def _is_excluded(resolved_path: str) -> bool:
+        if not excluded:
+            return False
+        return Path(resolved_path).name.lower() in excluded
+
+    def _resolve_explicit(candidate: str) -> str:
+        if not candidate or not isinstance(candidate, str):
+            return ""
+        cleaned = candidate.strip().strip('"').strip("'").strip()
+        if not cleaned:
+            return ""
+        expanded = os.path.expandvars(os.path.expanduser(cleaned))
+        p = Path(expanded)
+        if p.is_file():
+            resolved = os.path.abspath(str(p))
+            if not _is_excluded(resolved):
+                return resolved
+            return ""
+        which_hit = shutil.which(expanded)
+        if which_hit and not _is_excluded(which_hit):
+            return which_hit
+        return ""
+
+    for ep in (extra_paths or ()):
+        hit = _resolve_explicit(ep)
+        if hit:
+            return hit
+
+    for ev in (env_vars or ()):
+        val = os.getenv(ev, '')
+        if val:
+            hit = _resolve_explicit(val)
+            if hit:
+                return hit
+
+    clean_names = [n.strip() for n in (names or []) if n and isinstance(n, str) and n.strip()]
+    for name in clean_names:
+        which_hit = shutil.which(name)
+        if which_hit and not _is_excluded(which_hit):
+            return which_hit
+        p = Path(os.path.expandvars(os.path.expanduser(name)))
+        if p.is_file():
+            resolved = os.path.abspath(str(p))
+            if not _is_excluded(resolved):
+                return resolved
+
+    for d in _platform_cli_search_dirs():
+        for name in clean_names:
+            if sys.platform == 'win32' and not Path(name).suffix:
+                win_variants = (f"{name}.cmd", f"{name}.exe", f"{name}.bat", name)
+            else:
+                win_variants = (name,)
+            for variant in win_variants:
+                cand = d / variant
+                try:
+                    if cand.is_file():
+                        resolved = str(cand)
+                        if not _is_excluded(resolved):
+                            return resolved
+                except OSError:
+                    continue
+
+    return ""
+
+
+def _normalize_ollama_url(raw: str = "") -> str:
+    """Normalize an Ollama base URL from explicit config or OLLAMA_HOST env var."""
+    val = (raw or "").strip() or os.getenv("OLLAMA_HOST", "").strip() or "http://localhost:11434"
+    if "://" not in val:
+        val = f"http://{val}"
+    return val.rstrip("/")
+
+
+def probe_ollama_server(base_url: str = "", timeout: float = 2.0) -> Tuple[bool, List[str], str]:
+    """Probe an Ollama server's /api/tags endpoint without external HTTP dependencies."""
+    url = _normalize_ollama_url(base_url)
+    endpoint = f"{url}/api/tags"
+    try:
+        req = urllib.request.Request(endpoint, method="GET")
+        with urllib.request.urlopen(req, timeout=float(timeout or 2.0)) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw_body) if raw_body.strip() else {}
+        models: List[str] = []
+        seen = set()
+        for item in (data.get("models") or []):
+            if isinstance(item, dict):
+                name = str(item.get("name") or item.get("model") or "").strip()
+            elif isinstance(item, str):
+                name = item.strip()
+            else:
+                name = ""
+            if name and name not in seen:
+                seen.add(name)
+                models.append(name)
+        if models:
+            return True, models, f"Connected to {url} ({len(models)} model(s))."
+        return True, [], f"Connected to {url} (no models installed)."
+    except urllib.error.URLError as exc:
+        return False, [], f"Could not connect to {url}: {exc.reason}"
+    except Exception as exc:
+        return False, [], f"Could not connect to {url}: {exc}"
+
+
 def _tokenize_and_validate_cli_command(command: str) -> List[str]:
     """Safely tokenize a CLI command string, rejecting shell metacharacters and resolving the executable."""
     if not command or not isinstance(command, str):
@@ -292,7 +459,7 @@ def _tokenize_and_validate_cli_command(command: str) -> List[str]:
     if not tokens:
         raise ValueError("Empty CLI command.")
     exe = tokens[0]
-    resolved = shutil.which(exe)
+    resolved = find_cli_executable([exe])
     if resolved:
         tokens[0] = resolved
     elif os.path.isfile(exe):
@@ -559,8 +726,11 @@ class AISettings:
         'cached_ollama_models': [],
         'cached_deepseek_models': [],
         'cached_agy_models': [],
-        # CLI provider
-        'cli_command': '',  # e.g. 'gh copilot chat' or 'claude' or 'gemini'
+        # CLI provider & Codex CLI
+        'codex_cli_path': '',
+        'cli_command': '',  # e.g. 'claude -p {prompt_stdin}' or 'gh copilot chat'
+        'cli_mode': 'auto',
+        'cli_timeout': 120,
         # Context menu AI actions (right-click on selected text)
         'context_menu_actions': [
             {'name': 'Transfer to Chat', 'prompt': '', 'enabled': True},
@@ -768,11 +938,23 @@ class AISettings:
     
     @property
     def ollama_url(self) -> str:
-        return self.settings.get('ollama_url', 'http://localhost:11434')
+        raw = (self.settings.get('ollama_url', '') or '').strip()
+        env_host = os.getenv('OLLAMA_HOST', '').strip()
+        if (not raw or raw == 'http://localhost:11434') and env_host:
+            return _normalize_ollama_url(env_host)
+        return _normalize_ollama_url(raw)
     
     @ollama_url.setter
     def ollama_url(self, value: str):
         self.settings['ollama_url'] = value
+
+    @property
+    def codex_cli_path(self) -> str:
+        return str(self.settings.get('codex_cli_path', '') or '').strip()
+
+    @codex_cli_path.setter
+    def codex_cli_path(self, value: str):
+        self.settings['codex_cli_path'] = str(value or '').strip()
 
     @property
     def cli_command(self) -> str:
@@ -781,6 +963,30 @@ class AISettings:
     @cli_command.setter
     def cli_command(self, value: str):
         self.settings['cli_command'] = value
+
+    @property
+    def cli_mode(self) -> str:
+        val = str(self.settings.get('cli_mode', 'auto') or 'auto').strip().lower()
+        return val if val in ('auto', 'oneshot', 'interactive') else 'auto'
+
+    @cli_mode.setter
+    def cli_mode(self, value: str):
+        val = str(value or 'auto').strip().lower()
+        self.settings['cli_mode'] = val if val in ('auto', 'oneshot', 'interactive') else 'auto'
+
+    @property
+    def cli_timeout(self) -> int:
+        try:
+            return max(5, int(self.settings.get('cli_timeout', 120)))
+        except (TypeError, ValueError):
+            return 120
+
+    @cli_timeout.setter
+    def cli_timeout(self, value: int):
+        try:
+            self.settings['cli_timeout'] = max(5, int(value))
+        except (TypeError, ValueError):
+            self.settings['cli_timeout'] = 120
 
     @property
     def agy_path(self) -> str:
@@ -811,19 +1017,19 @@ class AISettings:
         if self.provider == 'openai':
             return bool(self.get('openai_api_key') or os.getenv('OPENAI_API_KEY'))
         if self.provider == 'codex':
-            return bool(shutil.which('codex'))
+            return bool(find_codex_cli_command(self.codex_cli_path))
         if self.provider in ('agy', 'antigravity'):
             cmd = self.agy_path or find_antigravity_cli_command()
             return bool(cmd)
         elif self.provider == 'gemini':
-            return bool(self.gemini_api_key)
+            return bool(self.gemini_api_key or os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY'))
         elif self.provider == 'deepseek':
-            return bool(self.deepseek_api_key)
+            return bool(self.deepseek_api_key or os.getenv('DEEPSEEK_API_KEY'))
         elif self.provider == 'ollama':
             return bool(self.ollama_url)
         elif self.provider == 'cli':
             return bool(self.cli_command)
-        return bool(self.api_key)
+        return bool(self.api_key or os.getenv('ANTHROPIC_API_KEY'))
     
     def get_available_models(self) -> List[str]:
         """Get available models for current provider"""
@@ -851,12 +1057,12 @@ class AISettings:
         if self.provider == "codex":
             return ""
         if self.provider == 'gemini':
-            return self.gemini_api_key
+            return self.gemini_api_key or os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
         elif self.provider == 'deepseek':
-            return self.deepseek_api_key
+            return self.deepseek_api_key or os.getenv("DEEPSEEK_API_KEY", "")
         elif self.provider == 'ollama':
             return ''  # Ollama doesn't use API keys
-        return self.api_key
+        return self.api_key or os.getenv("ANTHROPIC_API_KEY", "")
 
     @property
     def context_menu_actions(self) -> list:
@@ -1559,7 +1765,8 @@ class AnthropicClient(LLMClient):
         "claude-3-opus-20240229",
     ]
     
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str = ""):
+        api_key = (api_key or "").strip() or os.getenv('ANTHROPIC_API_KEY', '').strip()
         self.api_key = api_key
         self.client = None
         self._cached_models = None
@@ -1917,7 +2124,10 @@ class GeminiClient(LLMClient):
         "gemini-1.5-flash",
     ]
     
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str = ""):
+        api_key = (api_key or "").strip() or (
+            os.getenv('GEMINI_API_KEY', '') or os.getenv('GOOGLE_API_KEY', '')
+        ).strip()
         self.api_key = api_key
         self.client = None
         self._cached_models = None
@@ -2197,7 +2407,7 @@ class OllamaClient(LLMClient):
     ]
     
     def __init__(self, base_url: str = "http://localhost:11434"):
-        self.base_url = base_url.rstrip('/')
+        self.base_url = _normalize_ollama_url(base_url)
         self.api_key = ""  # Not used but kept for interface compatibility
         self._cached_models = None
         self._ollama_client = None
@@ -2450,7 +2660,8 @@ class DeepSeekClient(LLMClient):
         "deepseek-reasoner",
     ]
     
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str = ""):
+        api_key = (api_key or "").strip() or os.getenv('DEEPSEEK_API_KEY', '').strip()
         self.api_key = api_key
         self.client = None
         self._cached_models = []
@@ -2951,46 +3162,36 @@ if sys.platform == 'win32':
 # Antigravity CLI (agy) Provider Client & Helpers
 # =============================================================================
 
-@lru_cache(maxsize=1)
-def find_antigravity_cli_command() -> str:
-    candidates = []
+_AGY_CLI_CACHE: Dict[str, Optional[str]] = {"value": None}
 
-    # 1. Environment Variable Overrides
-    env_path = os.getenv("ANTIGRAVITY_CLI_PATH", os.getenv("AGY_PATH", "")).strip()
-    if env_path:
-        candidates.append(env_path)
 
-    # 2. Standard Global Paths (Windows & Cross-Platform)
-    home = Path.home()
-    local_agy = home / 'AppData' / 'Local' / 'agy' / 'bin' / 'agy.exe'
-    npm_dir = home / 'AppData' / 'Roaming' / 'npm'
-    
-    candidates.extend([
-        str(local_agy),
-        str(npm_dir / 'agy.cmd'),
-        str(npm_dir / 'antigravity.cmd'),
-        'agy.cmd',
-        'antigravity.cmd',
-        'agy.exe',
-        'antigravity.exe',
-        'agy',
-        'antigravity'
-    ])
+def find_antigravity_cli_command(refresh: bool = False) -> str:
+    """Locate the Antigravity CLI (agy) executable, caching the result unless refresh=True."""
+    if refresh or _AGY_CLI_CACHE["value"] is None:
+        names = (
+            ['agy.cmd', 'antigravity.cmd', 'agy.exe', 'antigravity.exe', 'agy', 'antigravity']
+            if sys.platform == 'win32'
+            else ['agy', 'antigravity']
+        )
+        _AGY_CLI_CACHE["value"] = find_cli_executable(
+            names,
+            env_vars=('ANTIGRAVITY_CLI_PATH', 'AGY_PATH'),
+            exclude_basenames=('gemini', 'gemini.exe', 'gemini.cmd', 'gemini.bat'),
+        )
+    return _AGY_CLI_CACHE["value"] or ""
 
-    for candidate in candidates:
-        if not candidate:
-            continue
-        # CRITICAL SAFETY GUARD: Exclude deprecated gemini cli executables
-        if 'gemini' in candidate.lower():
-            continue
-        candidate_path = Path(candidate)
-        if candidate_path.exists():
-            return str(candidate_path)
-        resolved = shutil.which(candidate)
-        if resolved and 'gemini' not in resolved.lower():
-            return resolved
 
-    return ""
+find_antigravity_cli_command.cache_clear = lambda: _AGY_CLI_CACHE.__setitem__("value", None)
+
+
+def find_codex_cli_command(custom_path: str = "") -> str:
+    """Locate the OpenAI Codex CLI executable from custom_path, env var, PATH, or standard dirs."""
+    names = ['codex.cmd', 'codex.exe', 'codex'] if sys.platform == 'win32' else ['codex']
+    return find_cli_executable(
+        names,
+        env_vars=('CODEX_CLI_PATH',),
+        extra_paths=[custom_path] if custom_path else None,
+    )
 
 
 def launch_cli_auth_window():
@@ -3403,9 +3604,9 @@ def list_antigravity_models(cli_command: str = "", raise_on_error: bool = False)
     if sys.platform == 'win32':
         run_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-    cmd = [executable, 'models']
+    cmd = _build_safe_popen_args([executable, 'models'])
     try:
-        completed = subprocess.run(cmd, **run_kwargs)
+        completed = subprocess.run(cmd, shell=False, **run_kwargs)
         if completed.returncode == 0 and completed.stdout:
             parsed = _parse_agy_models_output(completed.stdout)
             if parsed:
@@ -3544,12 +3745,217 @@ class CliClient(LLMClient):
     # Also strip bare \r and non-printable control chars
     _CTRL_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
 
-    def __init__(self, command: str):
-        self.command = command.strip()
+    def __init__(self, command: str, cli_mode: str = "auto", timeout: int = 120):
+        self.command = (command or "").strip()
+        mode = (cli_mode or "auto").strip().lower()
+        self.cli_mode = mode if mode in ("auto", "oneshot", "interactive") else "auto"
+        try:
+            self.timeout = max(5, int(timeout or 120))
+        except (TypeError, ValueError):
+            self.timeout = 120
         self._lock = threading.Lock()
         self._process: Optional['subprocess.Popen'] = None
         self._out_queue: 'queue.Queue[Optional[str]]' = queue.Queue()
         self._reader_thread: Optional[threading.Thread] = None
+
+    def _is_oneshot_mode(self, tokens: List[str]) -> bool:
+        """Return True if this CLI invocation should run in one-shot non-interactive mode."""
+        if self.cli_mode == "oneshot":
+            return True
+        if self.cli_mode == "interactive":
+            return False
+        return any("{prompt}" in t or "{prompt_stdin}" in t for t in tokens) or (
+            bool(tokens) and tokens[-1] == "-"
+        )
+
+    @staticmethod
+    def _format_oneshot_prompt(messages, system_prompt: str = '') -> str:
+        """Combine system prompt, conversation turns, and latest user message cleanly."""
+        turns: List[Tuple[str, str]] = []
+        sys_parts: List[str] = [system_prompt.strip()] if system_prompt and system_prompt.strip() else []
+        for msg in (messages or []):
+            if isinstance(msg, dict):
+                role = str(msg.get('role', 'user') or 'user').strip().lower()
+                content = str(msg.get('content', '') or '')
+            else:
+                role = str(getattr(msg, 'role', 'user') or 'user').strip().lower()
+                content = str(getattr(msg, 'content', '') or '')
+            if not content.strip():
+                continue
+            if role == 'system':
+                sys_parts.append(content.strip())
+            else:
+                turns.append((role, content.strip()))
+
+        if not sys_parts and len(turns) == 1 and turns[0][0] == 'user':
+            return turns[0][1]
+
+        sections: List[str] = []
+        if sys_parts:
+            sections.append("System:\n" + "\n\n".join(sys_parts))
+        if len(turns) == 1:
+            sections.append(turns[0][1])
+        elif turns:
+            history_lines = [f"{role.capitalize()}: {text}" for role, text in turns]
+            sections.append("\n\n".join(history_lines))
+        return "\n\n".join(sections).strip()
+
+    def _run_oneshot_stream(
+        self,
+        tokens: List[str],
+        messages,
+        system_prompt: str = '',
+        model=None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
+        """Execute a one-shot CLI subprocess safely, streaming stdout chunks and honoring timeout/cancellation."""
+        prompt = self._format_oneshot_prompt(messages, system_prompt=system_prompt)
+
+        argv: List[str] = []
+        for tok in tokens:
+            if "{model}" in tok:
+                if model:
+                    argv.append(tok.replace("{model}", str(model)))
+                else:
+                    if argv and argv[-1] in ("--model", "-m"):
+                        argv.pop()
+                continue
+            argv.append(tok)
+
+        stdin_data: Optional[bytes] = None
+        if any("{prompt}" in t for t in argv):
+            argv = [
+                (prompt if t == "{prompt}" else t.replace("{prompt}", prompt))
+                for t in argv
+            ]
+            stdin_data = None
+        elif any("{prompt_stdin}" in t for t in argv):
+            cleaned_argv: List[str] = []
+            for t in argv:
+                if t == "{prompt_stdin}":
+                    continue
+                stripped_t = t.replace("{prompt_stdin}", "")
+                if stripped_t:
+                    cleaned_argv.append(stripped_t)
+            argv = cleaned_argv
+            stdin_data = prompt.encode('utf-8')
+        else:
+            stdin_data = prompt.encode('utf-8')
+
+        popen_args = _build_safe_popen_args(argv)
+        popen_kwargs: Dict[str, Any] = {
+            'shell': False,
+            'stdin': subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.PIPE,
+        }
+        if sys.platform == 'win32':
+            popen_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+        proc = subprocess.Popen(popen_args, **popen_kwargs)
+        chunk_queue: 'queue.Queue[Tuple[str, Optional[bytes]]]' = queue.Queue()
+
+        def _write_stdin() -> None:
+            if proc.stdin is None or stdin_data is None:
+                return
+            try:
+                proc.stdin.write(stdin_data)
+                proc.stdin.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        def _read_stream(stream, tag: str) -> None:
+            try:
+                if stream is None:
+                    return
+                read_fn = getattr(stream, 'read1', None) or stream.read
+                while True:
+                    data = read_fn(4096)
+                    if not data:
+                        break
+                    chunk_queue.put((tag, data))
+            except Exception:
+                pass
+            finally:
+                chunk_queue.put((f'{tag}_eof', None))
+
+        threads: List[threading.Thread] = []
+        if stdin_data is not None:
+            t_in = threading.Thread(target=_write_stdin, daemon=True, name='CliOneshotStdin')
+            t_in.start()
+            threads.append(t_in)
+        t_out = threading.Thread(target=_read_stream, args=(proc.stdout, 'stdout'), daemon=True, name='CliOneshotStdout')
+        t_err = threading.Thread(target=_read_stream, args=(proc.stderr, 'stderr'), daemon=True, name='CliOneshotStderr')
+        t_out.start()
+        t_err.start()
+        threads.extend([t_out, t_err])
+
+        decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        stderr_chunks: List[bytes] = []
+        stdout_eof = False
+        stderr_eof = False
+        deadline = time.monotonic() + self.timeout
+
+        try:
+            while not (stdout_eof and stderr_eof):
+                if cancel_event is not None and cancel_event.is_set():
+                    if proc.poll() is None:
+                        proc.kill()
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if proc.poll() is None:
+                        proc.kill()
+                    raise RuntimeError(f"CLI command timed out after {self.timeout}s.")
+                try:
+                    kind, payload = chunk_queue.get(timeout=min(0.15, remaining))
+                except queue.Empty:
+                    continue
+                if kind == 'stdout_eof':
+                    stdout_eof = True
+                    tail = decoder.decode(b'', final=True)
+                    if tail:
+                        cleaned_tail = self._strip_ansi(tail)
+                        if cleaned_tail:
+                            yield cleaned_tail
+                elif kind == 'stderr_eof':
+                    stderr_eof = True
+                elif kind == 'stdout' and payload:
+                    text = decoder.decode(payload, final=False)
+                    if text:
+                        cleaned = self._strip_ansi(text)
+                        if cleaned:
+                            yield cleaned
+                elif kind == 'stderr' and payload:
+                    stderr_chunks.append(payload)
+
+            try:
+                rc = proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait(timeout=2.0)
+
+            stderr_text = b''.join(stderr_chunks).decode('utf-8', errors='replace').strip()
+            if rc != 0 and stderr_text:
+                excerpt = stderr_text[:500]
+                raise RuntimeError(f"CLI exited with code {rc}: {excerpt}")
+            if rc != 0:
+                raise RuntimeError(f"CLI exited with code {rc}.")
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            self._close_process_handles(proc)
+            for th in threads:
+                th.join(timeout=0.2)
 
     # ------------------------------------------------------------------ #
     # LLMClient ABC                                                        #
@@ -3559,6 +3965,8 @@ class CliClient(LLMClient):
                      temperature=0.7, on_chunk=None, **kwargs) -> str:
         full = ''
         for chunk in self.send_message_stream(messages, system_prompt=system_prompt, **kwargs):
+            if on_chunk:
+                on_chunk(chunk)
             full += chunk
         return full
 
@@ -3569,6 +3977,17 @@ class CliClient(LLMClient):
                             **kwargs):
         if cancel_event is not None and cancel_event.is_set():
             return
+        tokens = _tokenize_and_validate_cli_command(self.command)
+        if self._is_oneshot_mode(tokens):
+            yield from self._run_oneshot_stream(
+                tokens,
+                messages,
+                system_prompt=system_prompt,
+                model=model,
+                cancel_event=cancel_event,
+            )
+            return
+
         self._ensure_alive(cancel_event=cancel_event)
         if cancel_event is not None and cancel_event.is_set():
             return
@@ -3604,7 +4023,9 @@ class CliClient(LLMClient):
         except Exception as exc:
             return False, str(exc)
 
-        exe = os.path.basename(tokens[0])
+        resolved_path = tokens[0]
+        exe = os.path.basename(resolved_path)
+        mode_label = "one-shot mode" if self._is_oneshot_mode(tokens) else "interactive mode"
         _NOT_FOUND = ('not recognized', 'not found', 'no such file',
                       'command not found', 'cannot find', 'is not recognized')
         run_kwargs = {'capture_output': True, 'text': True, 'timeout': 8, 'shell': False}
@@ -3613,14 +4034,17 @@ class CliClient(LLMClient):
 
         for flag in ('--version', '--help'):
             try:
-                cmd_args = _build_safe_popen_args([tokens[0], flag])
+                cmd_args = _build_safe_popen_args([resolved_path, flag])
                 r = _sp.run(cmd_args, **run_kwargs)
                 output = (r.stdout or r.stderr or '').strip()
                 low = output.lower()
                 is_not_found = any(p in low for p in _NOT_FOUND)
                 if not is_not_found and (r.returncode == 0 or output):
                     first_line = output.split('\n')[0].strip() if output else ''
-                    return True, f'"{exe}" is available.' + (f'  {first_line}' if first_line else '')
+                    return True, (
+                        f'"{resolved_path}" is available ({mode_label}).'
+                        + (f'  {first_line}' if first_line else '')
+                    )
             except Exception:
                 continue
         return False, (
@@ -4185,24 +4609,32 @@ class ResponsesClient(_AssistantClient):
 class CodexClient(_AssistantClient):
     """Run each request in a fresh directory. Only the final response enters the chat."""
 
+    def __init__(self, cli_path: str = ""):
+        self.cli_path = (cli_path or "").strip()
+
     def get_available_models(self):
         return AISettings.CODEX_MODELS.copy()
 
     def test_connection(self):
-        cmd = shutil.which("codex")
+        cmd = find_codex_cli_command(self.cli_path)
         if not cmd:
-            return False, "Install the Codex CLI and add it to PATH."
+            return False, "Install the Codex CLI, add it to PATH, or set its path in AI Settings."
         try:
-            result = subprocess.run([cmd, "login", "status"], capture_output=True, timeout=8,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            result = subprocess.run(
+                _build_safe_popen_args([cmd, "login", "status"]),
+                capture_output=True,
+                shell=False,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             if result.returncode == 0:
-                return True, "Codex CLI signed in."
+                return True, f"Codex CLI signed in ({cmd})."
         except (OSError, subprocess.TimeoutExpired):
             pass
         return False, "Check your Codex installation and run codex login."
 
     def send_message_stream(self, messages, system_prompt="", model=None, images=None, cancel_event=None, **kwargs):
-        cmd = shutil.which("codex")
+        cmd = find_codex_cli_command(self.cli_path)
         if not cmd:
             raise RuntimeError("Install the Codex CLI and sign in with codex login.")
         if cancel_event and cancel_event.is_set():
@@ -4219,9 +4651,15 @@ class CodexClient(_AssistantClient):
                 path = Path(folder) / f"image-{i}.jpg"
                 path.write_bytes(base64.b64decode(image, validate=True))
                 args.extend(["--image", str(path)])
-            with subprocess.Popen([*args, "-"], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+            with subprocess.Popen(
+                _build_safe_popen_args([*args, "-"]),
+                cwd=folder,
+                shell=False,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ) as process:
                 data = prompt.encode("utf-8")
                 deadline = time.monotonic() + 300
                 try:
@@ -4251,7 +4689,7 @@ def get_llm_client(settings: AISettings) -> Optional[LLMClient]:
     if provider == "openai":
         return ResponsesClient(settings.get_current_api_key())
     if provider == "codex":
-        return CodexClient()
+        return CodexClient(cli_path=settings.codex_cli_path)
     if provider in ('agy', 'antigravity'):
         cli_cmd = settings.agy_path or find_antigravity_cli_command()
         model = settings.agy_model or AISettings.AGY_MODELS[0]
@@ -4261,12 +4699,12 @@ def get_llm_client(settings: AISettings) -> Optional[LLMClient]:
     elif provider == 'anthropic':
         if not ANTHROPIC_AVAILABLE:
             return None
-        return AnthropicClient(settings.api_key)
+        return AnthropicClient(settings.get_current_api_key())
     
     elif provider == 'gemini':
         if not GEMINI_AVAILABLE:
             return None
-        return GeminiClient(settings.gemini_api_key)
+        return GeminiClient(settings.get_current_api_key())
     
     elif provider == 'ollama':
         if not OLLAMA_AVAILABLE:
@@ -4276,14 +4714,134 @@ def get_llm_client(settings: AISettings) -> Optional[LLMClient]:
     elif provider == 'deepseek':
         if not OPENAI_AVAILABLE:
             return None
-        return DeepSeekClient(settings.deepseek_api_key)
+        return DeepSeekClient(settings.get_current_api_key())
 
     elif provider == 'cli':
         if not settings.cli_command:
             return None
-        return CliClient(settings.cli_command)
+        return CliClient(settings.cli_command, cli_mode=settings.cli_mode, timeout=settings.cli_timeout)
 
     return None
+
+
+CLI_PROVIDER_PRESETS: List[Dict[str, Any]] = [
+    {"name": "Claude Code (One-shot)", "command": "claude -p {prompt_stdin}", "mode": "oneshot", "bins": ["claude"]},
+    {"name": "Gemini CLI (One-shot)", "command": "gemini -p {prompt_stdin}", "mode": "oneshot", "bins": ["gemini"]},
+    {"name": "OpenAI Codex CLI (One-shot)", "command": "codex exec --sandbox read-only -", "mode": "oneshot", "bins": ["codex"]},
+    {"name": "Aider (One-shot)", "command": "aider --message {prompt} --no-git", "mode": "oneshot", "bins": ["aider"]},
+    {"name": "LLM CLI (One-shot)", "command": "llm {prompt}", "mode": "oneshot", "bins": ["llm"]},
+    {"name": "GitHub Copilot Chat (Interactive)", "command": "gh copilot chat", "mode": "interactive", "bins": ["gh"]},
+]
+
+
+def discover_ai_providers(
+    settings: Optional[AISettings] = None,
+    probe_network: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Inspect availability of built-in AI providers and common external CLI tools."""
+    s = settings
+
+    agy_setting = (s.agy_path if s else "").strip()
+    agy_names = (
+        ['agy.cmd', 'antigravity.cmd', 'agy.exe', 'antigravity.exe', 'agy', 'antigravity']
+        if sys.platform == 'win32'
+        else ['agy', 'antigravity']
+    )
+    agy_path = (
+        find_cli_executable(
+            agy_names,
+            env_vars=('ANTIGRAVITY_CLI_PATH', 'AGY_PATH'),
+            extra_paths=[agy_setting],
+            exclude_basenames=('gemini', 'gemini.exe', 'gemini.cmd', 'gemini.bat'),
+        )
+        if agy_setting
+        else find_antigravity_cli_command()
+    )
+    agy_source = "setting" if (agy_setting and agy_path) else ("cli" if agy_path else "none")
+
+    codex_setting = (s.codex_cli_path if s else "").strip()
+    codex_path = find_codex_cli_command(codex_setting)
+    codex_source = "setting" if (codex_setting and codex_path) else ("cli" if codex_path else "none")
+
+    ollama_url = s.ollama_url if s else _normalize_ollama_url()
+    env_ollama = bool(os.getenv("OLLAMA_HOST", "").strip())
+    if probe_network:
+        ol_ok, ol_models, ol_detail = probe_ollama_server(ollama_url)
+        ollama_entry: Dict[str, Any] = {
+            "available": ol_ok,
+            "path": ollama_url,
+            "source": "env" if env_ollama else "network",
+            "detail": ol_detail,
+            "models": ol_models,
+        }
+    else:
+        ollama_entry = {
+            "available": bool(ollama_url),
+            "path": ollama_url,
+            "source": "env" if env_ollama else "setting",
+            "detail": f"Configured at {ollama_url}",
+        }
+
+    def _api_entry(cfg_key: str, *env_names: str) -> Dict[str, Any]:
+        cfg_val = (s.get(cfg_key, "") if s else "").strip()
+        if cfg_val:
+            return {
+                "available": True,
+                "path": "",
+                "source": "setting",
+                "detail": "API key configured in settings.",
+            }
+        for ev in env_names:
+            if os.getenv(ev, "").strip():
+                return {
+                    "available": True,
+                    "path": "",
+                    "source": "env",
+                    "detail": f"Detected {ev} in environment.",
+                }
+        return {
+            "available": False,
+            "path": "",
+            "source": "none",
+            "detail": f"Not configured (set key or {' / '.join(env_names)}).",
+        }
+
+    cli_tools: Dict[str, Dict[str, Any]] = {}
+    for tool in ("claude", "gemini", "codex", "gh", "aider", "llm", "agy", "ollama"):
+        if tool == "agy":
+            t_path = agy_path
+        elif tool == "codex":
+            t_path = codex_path
+        else:
+            t_names = [f"{tool}.cmd", f"{tool}.exe", f"{tool}.bat", tool] if sys.platform == 'win32' else [tool]
+            t_path = find_cli_executable(t_names)
+        cli_tools[tool] = {
+            "available": bool(t_path),
+            "path": t_path,
+            "source": "cli" if t_path else "none",
+            "detail": f"Found at {t_path}" if t_path else f"{tool} not found.",
+        }
+
+    return {
+        "agy": {
+            "available": bool(agy_path),
+            "path": agy_path,
+            "source": agy_source,
+            "detail": f"Found at {agy_path}" if agy_path else "Antigravity CLI (agy) not found.",
+        },
+        "codex": {
+            "available": bool(codex_path),
+            "path": codex_path,
+            "source": codex_source,
+            "detail": f"Found at {codex_path}" if codex_path else "Codex CLI not found.",
+        },
+        "ollama": ollama_entry,
+        "anthropic": _api_entry("api_key", "ANTHROPIC_API_KEY"),
+        "gemini": _api_entry("gemini_api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "openai": _api_entry("openai_api_key", "OPENAI_API_KEY"),
+        "deepseek": _api_entry("deepseek_api_key", "DEEPSEEK_API_KEY"),
+        "cli_tools": cli_tools,
+    }
 
 
 # =============================================================================
