@@ -23,6 +23,25 @@ export interface SpellcheckHit {
 
 type MisspelledEntry = string[] | null;
 
+interface WordSpan {
+  from: number;
+  to: number;
+}
+
+interface WordOccurrence {
+  word: string;
+  from: number;
+  to: number;
+  spans: WordSpan[];
+}
+
+interface TextSegment {
+  textStart: number;
+  textEnd: number;
+  docFrom: number;
+  docTo: number;
+}
+
 interface SpellcheckPluginState {
   enabled: boolean;
   misspelledMap: Record<string, MisspelledEntry>;
@@ -68,32 +87,87 @@ function isWordIgnored(ignored: Set<string>, word: string): boolean {
   return ignored.has(word) || ignored.has(word.toLowerCase());
 }
 
-function extractDocumentWords(doc: PMNode): Array<{ word: string; from: number; to: number }> {
-  const occurrences: Array<{ word: string; from: number; to: number }> = [];
+function extractDocumentWords(doc: PMNode): WordOccurrence[] {
+  const occurrences: WordOccurrence[] = [];
 
-  doc.descendants((node, pos) => {
+  doc.descendants((node, blockPos) => {
     if (SKIP_CONTAINERS.has(node.type.name)) {
       return false;
     }
-    if (!node.isText && node.isAtom) {
+    if (!node.isTextblock) {
+      return !node.isAtom;
+    }
+
+    let logicalText = '';
+    const segments: TextSegment[] = [];
+
+    node.forEach((child, offset) => {
+      const childPos = blockPos + 1 + offset;
+      if (child.isText && child.text) {
+        if (child.marks.some((m) => m.type.name === 'deletion')) {
+          return;
+        }
+        if (child.marks.some((m) => m.type.name === 'code')) {
+          logicalText += '\uFFFC';
+          return;
+        }
+        const textStart = logicalText.length;
+        logicalText += child.text;
+        segments.push({
+          textStart,
+          textEnd: logicalText.length,
+          docFrom: childPos,
+          docTo: childPos + child.text.length,
+        });
+      } else {
+        logicalText += '\uFFFC';
+      }
+    });
+
+    if (segments.length === 0) {
       return false;
-    }
-    if (!node.isText || !node.text) {
-      return true;
-    }
-    if (node.marks.some((m) => m.type.name === 'code' || m.type.name === 'deletion')) {
-      return true;
     }
 
     WORD_REGEX.lastIndex = 0;
+    let segIdx = 0;
     let match: RegExpExecArray | null;
-    while ((match = WORD_REGEX.exec(node.text)) !== null) {
+    while ((match = WORD_REGEX.exec(logicalText)) !== null) {
       const word = match[1];
-      const from = pos + match.index;
-      const to = from + word.length;
-      occurrences.push({ word, from, to });
+      const mStart = match.index;
+      const mEnd = mStart + word.length;
+
+      while (segIdx < segments.length && segments[segIdx].textEnd <= mStart) {
+        segIdx += 1;
+      }
+
+      const spans: WordSpan[] = [];
+      for (let j = segIdx; j < segments.length && segments[j].textStart < mEnd; j += 1) {
+        const seg = segments[j];
+        const ovStart = Math.max(mStart, seg.textStart);
+        const ovEnd = Math.min(mEnd, seg.textEnd);
+        if (ovStart < ovEnd) {
+          const spanFrom = seg.docFrom + (ovStart - seg.textStart);
+          const spanTo = seg.docFrom + (ovEnd - seg.textStart);
+          const last = spans[spans.length - 1];
+          if (last && last.to === spanFrom) {
+            last.to = spanTo;
+          } else {
+            spans.push({ from: spanFrom, to: spanTo });
+          }
+        }
+      }
+
+      if (spans.length > 0) {
+        occurrences.push({
+          word,
+          from: spans[0].from,
+          to: spans[spans.length - 1].to,
+          spans,
+        });
+      }
     }
-    return true;
+
+    return false;
   });
 
   return occurrences;
@@ -111,27 +185,32 @@ function buildDecorations(
   const occurrences = extractDocumentWords(doc);
   const decos: Decoration[] = [];
 
-  for (const occ of occurrences) {
+  for (let i = 0; i < occurrences.length; i += 1) {
+    const occ = occurrences[i];
     if (isWordIgnored(ignoredWords, occ.word)) continue;
     const suggestions = lookupMisspelled(misspelledMap, occ.word);
     if (suggestions === undefined) continue;
 
-    decos.push(
-      Decoration.inline(
-        occ.from,
-        occ.to,
-        {
-          class: 'spellcheck-error',
-          'data-spell-word': occ.word,
-          'data-spell-from': String(occ.from),
-          'data-spell-to': String(occ.to),
-        },
-        {
-          word: occ.word,
-          suggestions,
-        }
-      )
-    );
+    const groupId = occ.spans.length > 1 ? `sc-grp-${i}` : '';
+    for (const span of occ.spans) {
+      decos.push(
+        Decoration.inline(
+          span.from,
+          span.to,
+          {
+            class: 'spellcheck-error',
+            'data-spell-word': occ.word,
+            'data-spell-from': String(occ.from),
+            'data-spell-to': String(occ.to),
+          },
+          {
+            word: occ.word,
+            suggestions,
+            groupId,
+          }
+        )
+      );
+    }
   }
 
   return DecorationSet.create(doc, decos);
@@ -154,17 +233,44 @@ function scheduleSpellcheckRequest(view: EditorView): void {
 
     const seen = new Set<string>();
     const uncheckedWords: string[] = [];
+    const knownMisspelled: Record<string, MisspelledEntry> = {};
+
     for (const occ of extractDocumentWords(view.state.doc)) {
       if (isWordIgnored(curState.ignoredWords, occ.word)) continue;
       if (seen.has(occ.word)) continue;
       seen.add(occ.word);
-      if (!knownWordsCache.has(occ.word)) {
+      const cached = knownWordsCache.get(occ.word);
+      if (cached === undefined) {
         uncheckedWords.push(occ.word);
+      } else if (cached !== false) {
+        knownMisspelled[occ.word] = cached;
       }
     }
+
     if (uncheckedWords.length === 0) {
+      if (
+        Object.keys(knownMisspelled).length > 0 ||
+        Object.keys(curState.misspelledMap).length > 0 ||
+        curState.decorations !== DecorationSet.empty
+      ) {
+        const decorations = buildDecorations(
+          view.state.doc,
+          curState.enabled,
+          knownMisspelled,
+          curState.ignoredWords
+        );
+        const tr = view.state.tr
+          .setMeta(spellcheckPluginKey, {
+            ...curState,
+            misspelledMap: knownMisspelled,
+            decorations,
+          })
+          .setMeta('addToHistory', false);
+        view.dispatch(tr);
+      }
       return;
     }
+
     lastSentDeltaBatch = new Set(uncheckedWords);
     activeOptions.onRequestSpellcheck?.(uncheckedWords);
   }, 450);
@@ -443,6 +549,11 @@ export function applySpellcheckResults(
       knownWordsCache.set(k, v);
       nextMap[k] = v;
     }
+    for (const [k, v] of knownWordsCache.entries()) {
+      if (v !== false) {
+        nextMap[k] = v;
+      }
+    }
     lastSentDeltaBatch.clear();
   } else {
     nextMap = incoming;
@@ -568,8 +679,25 @@ export function getSpellcheckAtPos(state: EditorState, pos: number): SpellcheckH
   if (!found || found.length === 0) return null;
 
   const dec = found[0];
-  const spec = (dec as unknown as { spec?: { word?: string; suggestions?: string[] | null } }).spec;
-  const word = spec?.word || state.doc.textBetween(dec.from, dec.to, '', '');
+  const spec = (dec as unknown as {
+    spec?: { word?: string; suggestions?: string[] | null; groupId?: string };
+  }).spec;
+  let fullFrom = dec.from;
+  let fullTo = dec.to;
+  if (spec?.groupId) {
+    const searchFrom = Math.max(0, dec.from - 256);
+    const searchTo = Math.min(state.doc.content.size, dec.to + 256);
+    const siblings = pluginState.decorations.find(
+      searchFrom,
+      searchTo,
+      (s: Record<string, unknown>) => s?.groupId === spec.groupId
+    );
+    for (const sib of siblings) {
+      if (sib.from < fullFrom) fullFrom = sib.from;
+      if (sib.to > fullTo) fullTo = sib.to;
+    }
+  }
+  const word = spec?.word || state.doc.textBetween(fullFrom, fullTo, '', '');
   const mapVal = lookupMisspelled(pluginState.misspelledMap, word);
   const suggestions =
     Array.isArray(mapVal)
@@ -581,8 +709,8 @@ export function getSpellcheckAtPos(state: EditorState, pos: number): SpellcheckH
   return {
     word,
     suggestions,
-    from: dec.from,
-    to: dec.to,
+    from: fullFrom,
+    to: fullTo,
   };
 }
 
@@ -667,9 +795,58 @@ export const SpellcheckExtension = Extension.create<SpellcheckOptions>({
               return meta;
             }
             if (tr.docChanged) {
+              let decorations = prev.decorations.map(tr.mapping, tr.doc);
+              if (decorations !== DecorationSet.empty) {
+                const docSize = tr.doc.content.size;
+                const touched: Array<[number, number]> = [];
+                for (let i = 0; i < tr.steps.length; i += 1) {
+                  const rest = tr.mapping.slice(i + 1);
+                  tr.mapping.maps[i].forEach((_os, _oe, newStart, newEnd) => {
+                    const mappedStart = rest.map(newStart, -1);
+                    const mappedEnd = rest.map(newEnd, 1);
+                    touched.push([Math.min(mappedStart, mappedEnd), Math.max(mappedStart, mappedEnd)]);
+                  });
+                  const stepAny = tr.steps[i] as { from?: unknown; to?: unknown };
+                  if (typeof stepAny.from === 'number' && typeof stepAny.to === 'number') {
+                    const mappedStart = rest.map(stepAny.from, -1);
+                    const mappedEnd = rest.map(stepAny.to, 1);
+                    touched.push([Math.min(mappedStart, mappedEnd), Math.max(mappedStart, mappedEnd)]);
+                  }
+                }
+                if (touched.length > 0) {
+                  const toRemoveSet = new Set<Decoration>();
+                  const groupIds = new Set<string>();
+                  for (const [rFrom, rTo] of touched) {
+                    const s = Math.max(0, rFrom - 1);
+                    const e = Math.min(docSize, rTo + 1);
+                    const hits = decorations.find(s, e);
+                    for (const hit of hits) {
+                      toRemoveSet.add(hit);
+                      const spec = (hit as unknown as { spec?: { groupId?: string } }).spec;
+                      if (spec?.groupId) {
+                        groupIds.add(spec.groupId);
+                      }
+                    }
+                  }
+                  if (groupIds.size > 0) {
+                    const siblings = decorations.find(
+                      undefined,
+                      undefined,
+                      (spec: Record<string, unknown>) =>
+                        typeof spec?.groupId === 'string' && groupIds.has(spec.groupId)
+                    );
+                    for (const sib of siblings) {
+                      toRemoveSet.add(sib);
+                    }
+                  }
+                  if (toRemoveSet.size > 0) {
+                    decorations = decorations.remove(Array.from(toRemoveSet));
+                  }
+                }
+              }
               return {
                 ...prev,
-                decorations: prev.decorations.map(tr.mapping, tr.doc),
+                decorations,
               };
             }
             return prev;

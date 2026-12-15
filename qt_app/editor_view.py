@@ -501,7 +501,10 @@ class WordDocumentTab(QWidget):
             "inTable": False,
             "tableStyle": "modern",
             "activeChangeId": None,
+            "activeChangeKind": None,
+            "activeChangeAuthor": "",
             "activeCommentId": None,
+            "highlight": None,
             "viewMode": "print",
             "currentPage": 1,
             "pageCount": 1,
@@ -749,6 +752,7 @@ class WordDocumentTab(QWidget):
                 "shapeWrap",
                 "activeChangeId",
                 "activeCommentId",
+                "highlight",
                 "viewMode",
                 "currentPage",
                 "pageCount",
@@ -1498,6 +1502,14 @@ class WordDocumentTab(QWidget):
         if cleaned and self.is_ready and self._spellcheck_enabled:
             self._run_js(
                 "window.editorAPI && window.editorAPI.acceptDictionaryWord("
+                f"{json.dumps(cleaned)});"
+            )
+
+    def ignore_spellcheck_word(self, word: str) -> None:
+        cleaned = str(word or "").strip()
+        if cleaned and self.is_ready and self._spellcheck_enabled:
+            self._run_js(
+                "window.editorAPI && window.editorAPI.ignoreSpellcheckWord("
                 f"{json.dumps(cleaned)});"
             )
 

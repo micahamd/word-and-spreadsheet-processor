@@ -76,6 +76,7 @@ import {
   applySpellcheckResults as applySpellcheckResultsToView,
   closeSpellcheckPopover,
   getSpellcheckAtPos,
+  ignoreSpellcheckWord,
   isSpellcheckPopoverOpen,
   resetSpellcheckDocumentState,
   setSpellcheckEnabled as setSpellcheckViewEnabled,
@@ -155,12 +156,6 @@ const pageFooterEl = document.getElementById('page-footer') as HTMLDivElement;
 const pageMetricsBadgeEl = document.getElementById('page-metrics-badge') as HTMLSpanElement;
 const pageNumberIndicatorEl = document.getElementById('page-number-indicator') as HTMLSpanElement;
 
-const reviewBarEl = document.getElementById('floating-review-bar') as HTMLDivElement;
-const reviewLabelEl = document.getElementById('review-bar-label') as HTMLSpanElement;
-const reviewAcceptBtn = document.getElementById('review-btn-accept') as HTMLButtonElement;
-const reviewRejectBtn = document.getElementById('review-btn-reject') as HTMLButtonElement;
-const reviewCommentBtn = document.getElementById('review-btn-comment') as HTMLButtonElement;
-
 const imageBarEl = document.getElementById('floating-image-bar') as HTMLDivElement;
 const imageCaptionRowEl = document.getElementById('image-caption-row') as HTMLDivElement;
 const imageCaptionInputEl = document.getElementById('image-caption-input') as HTMLInputElement;
@@ -176,9 +171,6 @@ const shapeLabelInputEl = document.getElementById('shape-label-input') as HTMLIn
 const shapeLabelApplyBtn = document.getElementById('shape-label-apply') as HTMLButtonElement;
 const shapeLabelClearBtn = document.getElementById('shape-label-clear') as HTMLButtonElement;
 let shapeLabelEditorOpen = false;
-
-let activeReviewChangeId: string | null = null;
-let activeReviewCommentId: string | null = null;
 
 const linkBarEl = document.getElementById('floating-link-bar') as HTMLDivElement | null;
 const linkBarUrlEl = document.getElementById('link-bar-url') as HTMLSpanElement | null;
@@ -412,7 +404,6 @@ const editor = new Editor({
       if (editor.isDestroyed) return;
       updatePageCountEstimate();
       emitSelectionState();
-      updateFloatingReviewBar();
       updateFloatingImageBar();
       updateFloatingShapeBar();
       updateFloatingLinkBar();
@@ -962,7 +953,6 @@ function emitDocumentDerivedUpdates(immediate = true): void {
   lastCanRedo = redoDepth(editor.state) > 0;
   updatePageCountEstimate();
   emitSelectionState();
-  updateFloatingReviewBar();
   updateFloatingImageBar();
   updateFloatingShapeBar();
   updateFloatingLinkBar();
@@ -1543,7 +1533,6 @@ const scheduleFloatingBarsReposition = () => {
     scrollRafPending = false;
     if (getSelectedImageInfo()) updateFloatingImageBar();
     if (getSelectedShapeInfo()) updateFloatingShapeBar();
-    if (reviewBarEl && !reviewBarEl.classList.contains('hidden')) updateFloatingReviewBar();
     if (linkBarEl && !linkBarEl.classList.contains('hidden')) updateFloatingLinkBar();
   });
 };
@@ -1582,9 +1571,58 @@ editorRootEl?.addEventListener('keydown', (ev: KeyboardEvent) => {
   }
 });
 
+interface PendingContextClick {
+  pos: number | null;
+  changeId: string | null;
+  changeKind: 'insertion' | 'deletion' | null;
+  changeAuthor: string;
+  commentId: string | null;
+  linkHref: string | null;
+  linkText: string;
+  timestamp: number;
+}
+let pendingContextClick: PendingContextClick | null = null;
+
+document.addEventListener('keydown', () => {
+  pendingContextClick = null;
+});
+document.addEventListener('mousedown', (ev) => {
+  if (ev.button !== 2) {
+    pendingContextClick = null;
+  }
+});
+
 editorRootEl?.addEventListener('contextmenu', (ev: MouseEvent) => {
-  const target = ev.target as HTMLElement | null;
-  const fig = target?.closest?.('figure.resizable-image-wrapper, figure.shape-block-wrapper') as HTMLElement | null;
+  const targetEl =
+    ev.target instanceof Element
+      ? ev.target
+      : (ev.target as Node | null)?.parentElement ?? null;
+  const coordsPos = editor.view.posAtCoords({ left: ev.clientX, top: ev.clientY })?.pos ?? null;
+  const tcEl = targetEl?.closest?.('ins.tc-ins, del.tc-del, [data-change-id]') as HTMLElement | null;
+  const changeId = tcEl?.getAttribute('data-change-id') || null;
+  const changeKind: 'insertion' | 'deletion' | null = tcEl
+    ? tcEl.tagName.toLowerCase() === 'del' || tcEl.classList.contains('tc-del')
+      ? 'deletion'
+      : 'insertion'
+    : null;
+  const changeAuthor = tcEl?.getAttribute('data-author') || '';
+  const commentEl = targetEl?.closest?.('.comment-anchor[data-comment-id]') as HTMLElement | null;
+  const commentId = commentEl?.getAttribute('data-comment-id') || null;
+  const linkEl = targetEl?.closest?.('a[href]') as HTMLAnchorElement | null;
+  const linkHref = linkEl?.getAttribute('href') || null;
+  const linkText = linkEl?.textContent || '';
+  pendingContextClick = {
+    pos: coordsPos,
+    changeId,
+    changeKind,
+    changeAuthor,
+    commentId,
+    linkHref,
+    linkText,
+    timestamp: Date.now(),
+  };
+
+  const fig = targetEl?.closest?.('figure.resizable-image-wrapper, figure.shape-block-wrapper') as HTMLElement | null;
   if (!fig) return;
   const wantType = fig.classList.contains('shape-block-wrapper') ? 'shapeBlock' : 'image';
   try {
@@ -1619,21 +1657,23 @@ editorRootEl?.addEventListener('contextmenu', (ev: MouseEvent) => {
 }, true);
 
 // ---------------------------------------------------------------------------
-// Floating Review Bar (Track Changes + Comments)
+// Track Changes & Comments Inspection Helpers
 // ---------------------------------------------------------------------------
 
-function inspectMarksAtCursor(): {
+function inspectMarksAtCursor(pos?: number): {
   changeId: string | null;
   changeKind: 'insertion' | 'deletion' | null;
   changeAuthor: string;
   commentId: string | null;
 } {
   const { state } = editor;
-  const { $from } = state.selection;
+  const hasExplicitPos =
+    typeof pos === 'number' && Number.isFinite(pos) && pos >= 0 && pos <= state.doc.content.size;
+  const $pos = hasExplicitPos ? state.doc.resolve(pos) : state.selection.$from;
   const candidates = [
-    ...$from.marks(),
-    ...($from.nodeBefore?.marks || []),
-    ...($from.nodeAfter?.marks || []),
+    ...$pos.marks(),
+    ...($pos.nodeBefore?.marks || []),
+    ...($pos.nodeAfter?.marks || []),
   ];
 
   let changeId: string | null = null;
@@ -1652,72 +1692,22 @@ function inspectMarksAtCursor(): {
     }
   }
 
+  if (!changeId && !hasExplicitPos && !state.selection.empty) {
+    state.doc.nodesBetween(state.selection.from, state.selection.to, (node) => {
+      if (changeId || !node.isText) return;
+      for (const m of node.marks) {
+        if (m.type.name === 'insertion' || m.type.name === 'deletion') {
+          changeId = String(m.attrs.changeId || '') || null;
+          changeKind = m.type.name as 'insertion' | 'deletion';
+          changeAuthor = String(m.attrs.author || '');
+          break;
+        }
+      }
+    });
+  }
+
   return { changeId: changeId || null, changeKind, changeAuthor, commentId: commentId || null };
 }
-
-function updateFloatingReviewBar(): void {
-  if (!reviewBarEl) return;
-  const info = inspectMarksAtCursor();
-  activeReviewChangeId = info.changeId;
-  activeReviewCommentId = info.commentId;
-
-  if (!info.changeId && !info.commentId) {
-    reviewBarEl.classList.add('hidden');
-    return;
-  }
-
-  const parts: string[] = [];
-  if (info.changeId) {
-    const tag = info.changeKind === 'deletion' ? 'Deleted' : 'Inserted';
-    parts.push(info.changeAuthor ? `${tag} · ${info.changeAuthor}` : tag);
-  }
-  if (info.commentId) {
-    parts.push(`Comment ${info.commentId}`);
-  }
-  reviewLabelEl.textContent = parts.join(' | ');
-
-  reviewAcceptBtn.classList.toggle('hidden', !info.changeId);
-  reviewRejectBtn.classList.toggle('hidden', !info.changeId);
-  reviewCommentBtn.classList.toggle('hidden', !info.commentId);
-
-  reviewBarEl.classList.remove('hidden');
-
-  try {
-    const coords = editor.view.coordsAtPos(editor.state.selection.from);
-    const barRect = reviewBarEl.getBoundingClientRect();
-    const topAbove = coords.top - barRect.height - 10;
-    const top = topAbove >= 8 ? topAbove : Math.min(window.innerHeight - barRect.height - 8, coords.bottom + 10);
-    const left = Math.max(8, Math.min(window.innerWidth - barRect.width - 8, coords.left));
-    reviewBarEl.style.top = `${Math.round(top)}px`;
-    reviewBarEl.style.left = `${Math.round(left)}px`;
-  } catch {
-    reviewBarEl.style.top = '16px';
-    reviewBarEl.style.left = '16px';
-  }
-}
-
-reviewAcceptBtn?.addEventListener('click', (ev) => {
-  ev.preventDefault();
-  if (activeReviewChangeId) {
-    acceptChange(editor, activeReviewChangeId);
-    emitDocumentDerivedUpdates();
-  }
-});
-
-reviewRejectBtn?.addEventListener('click', (ev) => {
-  ev.preventDefault();
-  if (activeReviewChangeId) {
-    rejectChange(editor, activeReviewChangeId);
-    emitDocumentDerivedUpdates();
-  }
-});
-
-reviewCommentBtn?.addEventListener('click', (ev) => {
-  ev.preventDefault();
-  if (activeReviewCommentId) {
-    notifyCommentClicked(activeReviewCommentId);
-  }
-});
 
 // ---------------------------------------------------------------------------
 // Hyperlink Helpers & Floating Link Popover
@@ -2732,7 +2722,10 @@ const editorAPI = {
     shapePos: number | null;
     shapeAttrs: Record<string, unknown> | null;
     activeChangeId: string | null;
+    activeChangeKind: 'insertion' | 'deletion' | null;
+    activeChangeAuthor: string;
     activeCommentId: string | null;
+    highlight: string | null;
     viewMode: 'print' | 'continuous';
     currentPage: number;
     pageCount: number;
@@ -2741,21 +2734,50 @@ const editorAPI = {
     spellFrom: number | null;
     spellTo: number | null;
   } {
+    const ctx =
+      pendingContextClick && Date.now() - pendingContextClick.timestamp < 1500
+        ? pendingContextClick
+        : null;
+    pendingContextClick = null;
+
     const { from, to } = editor.state.selection;
     const selectedText = from === to ? '' : editor.state.doc.textBetween(from, to, '\n', ' ');
-    const marksInfo = inspectMarksAtCursor();
+    const cursorMarks = inspectMarksAtCursor();
+    const clickMarks = ctx && ctx.pos !== null ? inspectMarksAtCursor(ctx.pos) : null;
+
+    const activeChangeId = ctx?.changeId || clickMarks?.changeId || cursorMarks.changeId;
+    const activeChangeKind = ctx?.changeId
+      ? ctx.changeKind
+      : clickMarks?.changeId
+        ? clickMarks.changeKind
+        : cursorMarks.changeKind;
+    const activeChangeAuthor = ctx?.changeId
+      ? ctx.changeAuthor
+      : clickMarks?.changeId
+        ? clickMarks.changeAuthor
+        : cursorMarks.changeAuthor;
+    const activeCommentId = ctx?.commentId || clickMarks?.commentId || cursorMarks.commentId;
+
     const linkInfo = getActiveLinkInfo();
+    const linkHref = ctx?.linkHref || (linkInfo ? linkInfo.href : null);
+    const linkText = ctx?.linkHref ? ctx.linkText : (linkInfo ? linkInfo.text : '');
+    const inLink = Boolean(linkHref);
+
     const pageCount = Math.max(1, getPageCount());
     const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
-    const spellHit = getSpellcheckAtPos(editor.state, from);
+    const spellHit =
+      (ctx && ctx.pos !== null ? getSpellcheckAtPos(editor.state, ctx.pos) : null) ||
+      getSpellcheckAtPos(editor.state, from);
     const imgInfo = getSelectedImageInfo();
     const shapeInfo = getSelectedShapeInfo();
+    const highlight = (editor.getAttributes('highlight')?.color as string | undefined) || null;
+
     return {
       selectedText,
       hasSelection: from !== to,
-      inLink: Boolean(linkInfo),
-      linkHref: linkInfo ? linkInfo.href : null,
-      linkText: linkInfo ? linkInfo.text : '',
+      inLink,
+      linkHref,
+      linkText,
       inTable: editor.isActive('table'),
       tableStyle: String(editor.getAttributes('table')?.tableStyle || 'modern'),
       inImage: Boolean(imgInfo),
@@ -2775,8 +2797,11 @@ const editorAPI = {
       inShape: Boolean(shapeInfo),
       shapePos: shapeInfo ? shapeInfo.pos : null,
       shapeAttrs: shapeInfo ? { ...shapeInfo.attrs } : null,
-      activeChangeId: marksInfo.changeId,
-      activeCommentId: marksInfo.commentId,
+      activeChangeId,
+      activeChangeKind,
+      activeChangeAuthor,
+      activeCommentId,
+      highlight,
       viewMode: getViewMode(),
       currentPage,
       pageCount,
@@ -2911,6 +2936,11 @@ const editorAPI = {
 
   acceptDictionaryWord(word: string): boolean {
     acceptDictionaryWordInView(editor.view, word);
+    return true;
+  },
+
+  ignoreSpellcheckWord(word: string): boolean {
+    ignoreSpellcheckWord(editor.view, word);
     return true;
   },
 
@@ -3063,7 +3093,6 @@ const editorAPI = {
     const ok = from < to ? editor.chain().focus().setComment(cid).run() : false;
     if (ok) {
       syncResolvedCommentDOM();
-      updateFloatingReviewBar();
     }
     return { ok, commentId: cid, quote };
   },
@@ -3109,7 +3138,6 @@ const editorAPI = {
         const tr = editor.state.tr.addMark(from, to, markType.create({ commentId: cid }));
         editor.view.dispatch(tr);
         syncResolvedCommentDOM();
-        updateFloatingReviewBar();
         return { ok: true, commentId: cid, quote: matchedText };
       }
     }
@@ -3121,7 +3149,6 @@ const editorAPI = {
     const ok = editor.commands.unsetComment(String(commentId || ''));
     if (ok) {
       syncResolvedCommentDOM();
-      updateFloatingReviewBar();
     }
     return ok;
   },

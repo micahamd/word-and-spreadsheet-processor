@@ -74,7 +74,8 @@ from qt_app.compare_dialog import CompareCombineDialog
 from qt_app.diff_preview_dialog import AIDiffPreviewDialog
 from qt_app.editor_view import EditorSchemeHandler, WordDocumentTab, register_app_scheme
 from qt_app.navigator_dock import NavigatorDock
-from qt_app.ribbon import WordRibbon
+from qt_app.ribbon import _HIGHLIGHT_SWATCHES, WordRibbon
+from qt_app.ribbon_icons import make_color_bar_icon
 from qt_app.sheet_tools import edit_rule, show_chart, saved_charts
 from qt_app.spreadsheet_view import QtSpreadsheetTab
 from qt_app.theme import (
@@ -3893,6 +3894,9 @@ class NoteProcessorWindow(QMainWindow):
         in_table = bool(snap.get("inTable"))
         table_style = str(snap.get("tableStyle") or "modern")
         active_tc_id = str(snap.get("activeChangeId") or "").strip()
+        active_tc_kind = str(snap.get("activeChangeKind") or "").strip().lower()
+        active_comment_id = str(snap.get("activeCommentId") or "").strip()
+        cur_highlight = str(snap.get("highlight") or "").strip().lower()
 
         misspelled = str(snap.get("misspelledWord") or "").strip()
         sugs = [str(s) for s in (snap.get("spellSuggestions") or []) if str(s).strip()]
@@ -3913,7 +3917,7 @@ class NoteProcessorWindow(QMainWindow):
 
         menu = QMenu(self)
 
-        # Spelling section (prepended when right-clicking a misspelled word)
+        # 1. Spelling section (prepended when right-clicking a misspelled word)
         if misspelled and s_from is not None and s_to is not None:
             def _replace_word(replacement: str) -> None:
                 if hasattr(doc, "replace_range_text"):
@@ -3937,9 +3941,31 @@ class NoteProcessorWindow(QMainWindow):
                 f"Add '{misspelled}' to Dictionary",
                 lambda _chk=False, w=misspelled: _add_to_dict(w),
             )
+            menu.addAction(
+                "Ignore in Document",
+                lambda _chk=False, w=misspelled: doc.ignore_spellcheck_word(w),
+            )
             menu.addSeparator()
 
-        # Image context actions (when an image is selected)
+        # 2. Contextual Track Changes actions (only when cursor / click is on a tracked change)
+        if active_tc_id:
+            if active_tc_kind == "insertion":
+                accept_lbl, reject_lbl = "Accept Insertion", "Reject Insertion"
+            elif active_tc_kind == "deletion":
+                accept_lbl, reject_lbl = "Accept Deletion", "Reject Deletion"
+            else:
+                accept_lbl, reject_lbl = "Accept Change", "Reject Change"
+            menu.addAction(
+                accept_lbl,
+                lambda _chk=False, cid=active_tc_id: doc.accept_change(cid),
+            )
+            menu.addAction(
+                reject_lbl,
+                lambda _chk=False, cid=active_tc_id: doc.reject_change(cid),
+            )
+            menu.addSeparator()
+
+        # 3. Image context actions (when an image is selected)
         if in_image:
             cur_align = str(img_attrs.get("align") or "center")
             cur_wrap = str(img_attrs.get("wrap") or "block")
@@ -4004,7 +4030,7 @@ class NoteProcessorWindow(QMainWindow):
             menu.addAction("Delete Image", lambda: doc.exec_cmd("deleteSelectedImage"))
             menu.addSeparator()
 
-        # Shape / Line context actions (when a shape or line is selected)
+        # 4. Shape / Line context actions (when a shape or line is selected)
         if in_shape:
             cur_stype = str(shape_attrs.get("shapeType") or "hline")
             cur_sstyle = str(shape_attrs.get("strokeStyle") or "solid")
@@ -4095,7 +4121,7 @@ class NoteProcessorWindow(QMainWindow):
             menu.addAction("Delete Shape", lambda: doc.exec_cmd("deleteSelectedShape"))
             menu.addSeparator()
 
-        # Clipboard actions
+        # 5. Hyperlink actions (when cursor / click is on a link)
         if in_link and link_href:
             def _open_link(u: str = link_href, t: WordDocumentTab = doc) -> None:
                 if u.startswith("#"):
@@ -4117,6 +4143,7 @@ class NoteProcessorWindow(QMainWindow):
             menu.addAction("Remove Hyperlink", lambda: doc.exec_cmd("unsetLink", None))
             menu.addSeparator()
 
+        # 6. Clipboard actions (pruned)
         act_cut = menu.addAction(
             "Cut",
             lambda: doc.trigger_web_action(QWebEnginePage.WebAction.Cut),
@@ -4135,23 +4162,33 @@ class NoteProcessorWindow(QMainWindow):
             "Paste as Plain Text",
             lambda: doc.trigger_web_action(QWebEnginePage.WebAction.PasteAndMatchStyle),
         )
-        menu.addAction(
-            "Select All",
-            lambda: doc.trigger_web_action(QWebEnginePage.WebAction.SelectAll),
-        )
 
-        # Formatting submenu
+        # 7. Highlight, Formatting, and contextual Table submenus
         menu.addSeparator()
+        hl_menu = menu.addMenu("Highlight")
+        for name, hex_c in _HIGHLIGHT_SWATCHES:
+            hl_act = QAction(
+                make_color_bar_icon(hex_c, size=14, mode="swatch"),
+                name,
+                hl_menu,
+            )
+            hl_act.setCheckable(True)
+            hl_act.setChecked(cur_highlight == hex_c.lower())
+            hl_act.triggered.connect(
+                lambda _chk=False, col=hex_c: doc.exec_cmd("setHighlight", {"color": col})
+            )
+            hl_menu.addAction(hl_act)
+        hl_menu.addSeparator()
+        hl_menu.addAction("Remove Highlight", lambda: doc.exec_cmd("unsetHighlight", None))
+
         fmt_menu = menu.addMenu("Formatting")
         fmt_menu.addAction("Bold", lambda: doc.exec_cmd("toggleBold"))
         fmt_menu.addAction("Italic", lambda: doc.exec_cmd("toggleItalic"))
         fmt_menu.addAction("Underline", lambda: doc.exec_cmd("toggleUnderline"))
         fmt_menu.addAction("Strikethrough", lambda: doc.exec_cmd("toggleStrike"))
-        fmt_menu.addAction("Highlight", lambda: doc.exec_cmd("setHighlight"))
         fmt_menu.addSeparator()
         fmt_menu.addAction("Clear Formatting", lambda: doc.exec_cmd("clearFormatting"))
 
-        # Table submenu (when cursor is inside a table)
         if in_table:
             tbl_menu = menu.addMenu("Table")
             tbl_menu.addAction("Add Row Above", lambda: doc.exec_cmd("tableAddRowBefore"))
@@ -4184,7 +4221,7 @@ class NoteProcessorWindow(QMainWindow):
             tbl_menu.addSeparator()
             tbl_menu.addAction("Delete Table", lambda: doc.exec_cmd("deleteTable"))
 
-        # Review actions
+        # 8. Insert Link & Comments
         menu.addSeparator()
         if not in_link:
             menu.addAction(
@@ -4192,18 +4229,15 @@ class NoteProcessorWindow(QMainWindow):
                 lambda _chk=False, t=doc: self._open_hyperlink_dialog(t),
             )
         menu.addAction("Add Comment...", lambda: self._add_comment_to_word_tab(doc))
-        if active_tc_id:
+        if active_comment_id:
             menu.addAction(
-                "Accept Change",
-                lambda _chk=False, cid=active_tc_id: doc.accept_change(cid),
-            )
-            menu.addAction(
-                "Reject Change",
-                lambda _chk=False, cid=active_tc_id: doc.reject_change(cid),
+                "Open Comment",
+                lambda _chk=False, cid=active_comment_id: self._on_word_comment_clicked(doc, cid),
             )
 
-        # AI Actions section
+        # 9. Compact AI Actions & Read Aloud submenus
         menu.addSeparator()
+        ai_menu = menu.addMenu("AI Actions")
         enabled_actions = list(self.ai_dock.settings.get_enabled_context_actions() or [])
         has_transfer = any(
             isinstance(a, dict)
@@ -4217,7 +4251,7 @@ class NoteProcessorWindow(QMainWindow):
             for a in enabled_actions
         )
         if not has_transfer:
-            act_transfer = menu.addAction(
+            act_transfer = ai_menu.addAction(
                 "Transfer to Chat",
                 lambda _chk=False, t=sel_text: self._context_transfer_to_chat(t),
             )
@@ -4229,12 +4263,12 @@ class NoteProcessorWindow(QMainWindow):
             name = str(action_item.get("name") or "AI Action").strip() or "AI Action"
             prompt = str(action_item.get("prompt") or "")
             if not prompt.strip() and "transfer" in name.lower():
-                act = menu.addAction(
+                act = ai_menu.addAction(
                     name,
                     lambda _chk=False, t=sel_text: self._context_transfer_to_chat(t),
                 )
             else:
-                act = menu.addAction(
+                act = ai_menu.addAction(
                     name,
                     lambda _chk=False, a=dict(action_item), t=sel_text: self._context_run_ai_action(
                         a, t
@@ -4242,25 +4276,25 @@ class NoteProcessorWindow(QMainWindow):
                 )
             act.setEnabled(has_sel)
 
-        act_rewrite = menu.addAction(
+        ai_menu.addSeparator()
+        act_rewrite = ai_menu.addAction(
             "Suggest Rewrite (Track Changes)",
             lambda _chk=False, t=sel_text: self._trigger_ai_rewrite_prompt(doc, explicit_text=t),
         )
         act_rewrite.setEnabled(bool(has_sel or doc is not None))
-        menu.addAction(
+        ai_menu.addAction(
             "Customize AI Actions...",
             lambda: self._handle_action("ai_settings", {"tab": 2}),
         )
 
-        # Dictation section
-        menu.addSeparator()
-        act_read_sel = menu.addAction(
+        tts_menu = menu.addMenu("Read Aloud")
+        act_read_sel = tts_menu.addAction(
             "Read Selection Aloud",
             lambda _chk=False, t=sel_text: self._tts_read_selection(explicit_text=t),
         )
         act_read_sel.setEnabled(has_sel)
-        menu.addAction("Read Document Aloud", self._tts_read_document)
-        menu.addAction("Stop Reading", lambda: self._handle_action("tts_stop", None))
+        tts_menu.addAction("Read Document Aloud", self._tts_read_document)
+        tts_menu.addAction("Stop Reading", lambda: self._handle_action("tts_stop", None))
 
         return menu
 

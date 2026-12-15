@@ -1310,28 +1310,8 @@ body[data-theme='dark'] .sheet-break-band {
 }
 
 /* -------------------------------------------------------------------------
-   Floating Review Bar
+   Floating Link Bar & Review Buttons
    ------------------------------------------------------------------------- */
-
-#floating-review-bar {
-  position: fixed;
-  z-index: 9999;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  background: var(--popover-bg);
-  color: var(--popover-fg);
-  border: 1px solid var(--popover-border);
-  border-radius: 8px;
-  box-shadow: var(--popover-shadow);
-  font-size: 12px;
-  contain: layout style;
-}
-
-#floating-review-bar.hidden {
-  display: none;
-}
 
 #floating-link-bar {
   position: fixed;
@@ -1359,16 +1339,6 @@ body[data-theme='dark'] .sheet-break-band {
   color: var(--accent);
   margin-right: 4px;
   max-width: 210px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-#review-bar-label {
-  font-weight: 600;
-  color: var(--page-muted);
-  margin-right: 4px;
-  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2073,7 +2043,6 @@ body[data-theme='dark'] .sheet-break-band {
   #page-header-strip,
   #page-footer-strip,
   #page-metrics-badge,
-  #floating-review-bar,
   #floating-image-bar,
   #floating-shape-bar,
   .resize-handle,
