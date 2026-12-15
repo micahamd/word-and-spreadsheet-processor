@@ -742,18 +742,21 @@ def preprocess_excel_formula(expr: str) -> str:
         + r"|(?<![A-Za-z0-9_'])([A-Za-z_][A-Za-z0-9_.]*)!" + _ref_body
     )
 
+    def _excel_dq(s: str) -> str:
+        return '"' + str(s).replace('"', '""') + '"'
+
     def _format_xsheet(sheet_name: str, offset: int, m: re.Match) -> str:
-        s_json = json.dumps(sheet_name)
+        s_dq = _excel_dq(sheet_name)
         if m.group(offset) is not None:
             r1 = f"{m.group(offset)}{m.group(offset + 1)}"
             r2 = f"{m.group(offset + 2)}{m.group(offset + 3)}"
-            return f'_XSHEET_RANGE_({s_json}, {json.dumps(r1)}, {json.dumps(r2)})'
+            return f'_XSHEET_RANGE_({s_dq}, {_excel_dq(r1)}, {_excel_dq(r2)})'
         if m.group(offset + 4) is not None:
-            return f'_XSHEET_COLRANGE_({s_json}, {json.dumps(m.group(offset + 4))}, {json.dumps(m.group(offset + 5))})'
+            return f'_XSHEET_COLRANGE_({s_dq}, {_excel_dq(m.group(offset + 4))}, {_excel_dq(m.group(offset + 5))})'
         if m.group(offset + 6) is not None:
-            return f'_XSHEET_ROWRANGE_({s_json}, {int(m.group(offset + 6))}, {int(m.group(offset + 7))})'
+            return f'_XSHEET_ROWRANGE_({s_dq}, {int(m.group(offset + 6))}, {int(m.group(offset + 7))})'
         ref = f"{m.group(offset + 8)}{m.group(offset + 9)}"
-        return f'_XSHEET_CELL_({s_json}, {json.dumps(ref)})'
+        return f'_XSHEET_CELL_({s_dq}, {_excel_dq(ref)})'
 
     def _xsheet_repl(m: re.Match) -> str:
         if m.group(1) is not None:

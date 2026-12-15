@@ -711,7 +711,7 @@ class NoteProcessorWindow(QMainWindow):
 
         edit_menu.addSeparator()
         act_cmd_palette = QAction("Command &Palette...", self)
-        act_cmd_palette.setShortcuts([QKeySequence("Ctrl+K"), QKeySequence("Ctrl+Shift+P")])
+        act_cmd_palette.setShortcut(QKeySequence("Ctrl+K"))
         act_cmd_palette.triggered.connect(self._open_command_palette)
         edit_menu.addAction(act_cmd_palette)
 
@@ -4276,12 +4276,11 @@ class NoteProcessorWindow(QMainWindow):
                         "content": blocks[:s_idx] + merged_blocks + blocks[e_idx:],
                     }
                 else:
-                    diff_result = compute_ast_track_changes(
-                        payload,
-                        revised,
-                        author="AI Assistant",
+                    self.statusBar().showMessage(
+                        "Rewrite skipped. Could not map AI track changes to the current selection.",
+                        8000,
                     )
-                    target_merged_doc = diff_result["merged_doc"]
+                    return
 
                 if not self._headless:
                     dlg = AIDiffPreviewDialog(
@@ -4942,7 +4941,8 @@ class NoteProcessorWindow(QMainWindow):
             "Ctrl+W: Close Tab\n"
             "Ctrl+F: Find & Replace\n"
             "Ctrl+P: Print Preview\n"
-            "Ctrl+K / Ctrl+Shift+P: Command Palette\n"
+            "Ctrl+Shift+P: Print\n"
+            "Ctrl+K: Command Palette\n"
             "Ctrl+B / I / U: Bold / Italic / Underline\n"
             "Ctrl+Z / Y: Undo / Redo\n"
             "Ctrl+Arrows / Ctrl+Home / Ctrl+End: Jump to data edge (Spreadsheet)\n"
