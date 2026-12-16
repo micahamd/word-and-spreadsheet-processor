@@ -144,6 +144,9 @@ let suppressDirty = false;
 let lastCanUndo = false;
 let lastCanRedo = false;
 let lastSelectionStateJson = '';
+let lastOutlineJson = '';
+let lastStatsJson = '';
+let lastTrackChangesJson = '';
 let derivedScanTimer: number | null = null;
 let scrollRafPending = false;
 
@@ -939,9 +942,24 @@ function flushHeavyDocumentScans(): void {
     window.clearTimeout(derivedScanTimer);
     derivedScanTimer = null;
   }
-  notifyOutline(extractOutline());
-  notifyStats(extractStats());
-  notifyTrackChanges(listTrackChanges(editor) as unknown as Array<Record<string, unknown>>);
+  const outline = extractOutline();
+  const outlineJson = JSON.stringify(outline);
+  if (outlineJson !== lastOutlineJson) {
+    lastOutlineJson = outlineJson;
+    notifyOutline(outline);
+  }
+  const stats = extractStats();
+  const statsJson = JSON.stringify(stats);
+  if (statsJson !== lastStatsJson) {
+    lastStatsJson = statsJson;
+    notifyStats(stats);
+  }
+  const changes = listTrackChanges(editor) as unknown as Array<Record<string, unknown>>;
+  const changesJson = JSON.stringify(changes);
+  if (changesJson !== lastTrackChangesJson) {
+    lastTrackChangesJson = changesJson;
+    notifyTrackChanges(changes);
+  }
 }
 
 function emitDocumentDerivedUpdates(immediate = true): void {
@@ -969,7 +987,7 @@ function emitDocumentDerivedUpdates(immediate = true): void {
     if (!editor.isDestroyed) {
       flushHeavyDocumentScans();
     }
-  }, 200);
+  }, 300);
 }
 
 // ---------------------------------------------------------------------------
@@ -2545,6 +2563,9 @@ const editorAPI = {
 
     suppressDirty = true;
     lastSelectionStateJson = '';
+    lastOutlineJson = '';
+    lastStatsJson = '';
+    lastTrackChangesJson = '';
     try {
       applyPageSetupToDOM(data.page_setup || DEFAULT_PAGE_SETUP);
       setResolvedComments(resolvedIds);
@@ -3227,6 +3248,10 @@ window.editorAPI = editorAPI;
 // ---------------------------------------------------------------------------
 
 initQtBridge(() => {
+  lastSelectionStateJson = '';
+  lastOutlineJson = '';
+  lastStatsJson = '';
+  lastTrackChangesJson = '';
   emitDocumentDerivedUpdates();
 });
 

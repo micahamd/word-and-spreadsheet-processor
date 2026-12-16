@@ -94,6 +94,9 @@ class CommentsReviewDock(QDockWidget):
         self._highlighted_comment_id: Optional[str] = None
         self._reply_open_cid: Optional[str] = None
         self._comment_cards: Dict[str, QFrame] = {}
+        self._changes_ui_dirty: bool = False
+        self._rendered_changes_sig: Optional[tuple] = None
+        self._change_card_entries: List[dict] = []
         self._is_dark: bool = False
         self._accent: str = "#7c3aed"
 
@@ -119,6 +122,7 @@ class CommentsReviewDock(QDockWidget):
         root_layout.setSpacing(4)
 
         self.tabs = QTabWidget(container)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         root_layout.addWidget(self.tabs)
 
         self._build_comments_tab()
@@ -245,7 +249,11 @@ class CommentsReviewDock(QDockWidget):
         self._accent = (accent or "").strip() or ("#8b5cf6" if self._is_dark else "#7c3aed")
         self._apply_chrome_theme()
         self._refresh_comments_ui()
-        self._refresh_track_changes_ui()
+        self._rendered_changes_sig = None
+        if self.isVisible() and self.tabs.currentIndex() == 1:
+            self._refresh_track_changes_ui()
+        else:
+            self._changes_ui_dirty = True
 
     def _apply_chrome_theme(self) -> None:
         accent = self._accent or ("#8b5cf6" if self._is_dark else "#7c3aed")
@@ -318,6 +326,46 @@ class CommentsReviewDock(QDockWidget):
         for btn in self._filter_buttons.values():
             btn.setStyleSheet(filter_style)
 
+        if self._is_dark:
+            self._changes_container.setStyleSheet(
+                "QFrame#trackChangeCard { border: 1px solid #334155; border-radius: 6px; background-color: #1e293b; }"
+                "QLabel#tcBadgeDel { background-color: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700; }"
+                "QLabel#tcBadgeIns { background-color: #14532d; color: #bbf7d0; border: 1px solid #166534; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700; }"
+                "QLabel#tcAuthor { color: #f1f5f9; font-weight: 600; font-size: 11px; border: none; background: transparent; }"
+                "QLabel#tcDate { color: #94a3b8; font-size: 10px; border: none; background: transparent; }"
+                "QLabel#tcSnippetDel { color: #fca5a5; text-decoration: line-through; border: none; background: transparent; }"
+                "QLabel#tcSnippetIns { color: #86efac; border: none; background: transparent; }"
+                "QPushButton#tcJumpBtn { background-color: #0f172a; color: #e2e8f0; "
+                "padding: 2px 8px; font-size: 11px; border-radius: 4px; border: 1px solid #475569; }"
+                "QPushButton#tcJumpBtn:hover { background-color: #334155; }"
+                "QPushButton#tcAcceptBtn { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #14532d; color: #bbf7d0; border: 1px solid #166534; }"
+                "QPushButton#tcAcceptBtn:hover { background-color: #166534; }"
+                "QPushButton#tcRejectBtn { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; }"
+                "QPushButton#tcRejectBtn:hover { background-color: #991b1b; }"
+            )
+        else:
+            self._changes_container.setStyleSheet(
+                "QFrame#trackChangeCard { border: 1px solid #d1d5db; border-radius: 6px; }"
+                "QLabel#tcBadgeDel { background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700; }"
+                "QLabel#tcBadgeIns { background-color: #dcfce7; color: #166534; border: 1px solid #86efac; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700; }"
+                "QLabel#tcAuthor { font-weight: 600; font-size: 11px; }"
+                "QLabel#tcDate { color: #6b7280; font-size: 10px; }"
+                "QLabel#tcSnippetDel { color: #991b1b; text-decoration: line-through; }"
+                "QLabel#tcSnippetIns { color: #166534; }"
+                "QPushButton#tcJumpBtn { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "border: 1px solid #d1d5db; }"
+                "QPushButton#tcAcceptBtn { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #dcfce7; color: #166534; border: 1px solid #86efac; }"
+                "QPushButton#tcRejectBtn { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
+                "background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }"
+            )
+
     def set_author_name(self, name: str) -> None:
         cleaned = (name or "").strip() or "Reviewer"
         self._author_name = cleaned
@@ -331,8 +379,80 @@ class CommentsReviewDock(QDockWidget):
             self._reply_open_cid = None
         self._refresh_comments_ui()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._changes_ui_dirty and self.tabs.currentIndex() == 1:
+            self._refresh_track_changes_ui()
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == 1 and self._changes_ui_dirty and self.isVisible():
+            self._refresh_track_changes_ui()
+
+    @staticmethod
+    def _track_change_key(change: dict) -> tuple:
+        return (
+            str(change.get("changeId") or change.get("id") or ""),
+            str(change.get("kind") or "insertion").lower(),
+            str(change.get("author") or ""),
+        )
+
+    @staticmethod
+    def _track_changes_signature(changes: List[dict]) -> tuple:
+        return tuple(
+            (
+                str(c.get("changeId") or c.get("id") or ""),
+                str(c.get("kind") or "insertion").lower(),
+                str(c.get("author") or ""),
+                str(c.get("date") or ""),
+                str(c.get("text") or ""),
+            )
+            for c in changes
+        )
+
+    @staticmethod
+    def _format_tc_snippet(raw_text: object) -> str:
+        text = str(raw_text or "").replace("\n", " ")
+        if len(text) > 160:
+            return text[:157] + "..."
+        return text or "(empty)"
+
     def update_track_changes(self, changes: list) -> None:
-        self._track_changes = copy.deepcopy(list(changes or []))
+        valid = [dict(c) for c in (changes or []) if isinstance(c, dict)]
+        self._track_changes = valid
+        count = len(valid)
+        self.tabs.setTabText(1, f"Track Changes ({count})")
+        self.accept_all_btn.setEnabled(count > 0)
+        self.reject_all_btn.setEnabled(count > 0)
+
+        sig = self._track_changes_signature(valid)
+        if sig == self._rendered_changes_sig and not self._changes_ui_dirty:
+            return
+
+        if not self.isVisible() or self.tabs.currentIndex() != 1:
+            self._changes_ui_dirty = True
+            return
+
+        if valid and len(valid) == len(self._change_card_entries):
+            keys_match = all(
+                self._track_change_key(valid[i]) == self._change_card_entries[i]["key"]
+                for i in range(len(valid))
+            )
+            if keys_match:
+                for i, change in enumerate(valid):
+                    entry = self._change_card_entries[i]
+                    snippet = self._format_tc_snippet(change.get("text"))
+                    if entry["snippet_text"] != snippet:
+                        entry["snippet_lbl"].setText(snippet)
+                        entry["snippet_text"] = snippet
+                    dt = _format_short_date(str(change.get("date") or ""))
+                    if entry["dt_text"] != dt:
+                        entry["dt_lbl"].setText(dt)
+                        entry["dt_lbl"].setVisible(bool(dt))
+                        entry["dt_text"] = dt
+                self._rendered_changes_sig = sig
+                self._changes_ui_dirty = False
+                return
+
         self._refresh_track_changes_ui()
 
     def set_track_changes_enabled(self, enabled: bool) -> None:
@@ -721,24 +841,41 @@ class CommentsReviewDock(QDockWidget):
         self.accept_all_btn.setEnabled(count > 0)
         self.reject_all_btn.setEnabled(count > 0)
 
-        _clear_layout(self._changes_layout)
-        if not valid:
-            empty_lbl = QLabel(
-                "No tracked changes in this document.\n"
-                "Enable 'Suggesting Mode' or run AI Rewrite to record suggestions.",
-                self._changes_container,
-            )
-            empty_lbl.setWordWrap(True)
-            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_color = "#94a3b8" if self._is_dark else "#6b7280"
-            empty_lbl.setStyleSheet(f"color: {empty_color}; padding: 24px 12px;")
-            self._changes_layout.addWidget(empty_lbl)
-            self._changes_layout.addStretch(1)
-            return
-
-        for change in valid:
-            self._changes_layout.addWidget(self._create_change_card(change))
-        self._changes_layout.addStretch(1)
+        self._changes_container.setUpdatesEnabled(False)
+        try:
+            self._change_card_entries.clear()
+            _clear_layout(self._changes_layout)
+            if not valid:
+                empty_lbl = QLabel(
+                    "No tracked changes in this document.\n"
+                    "Enable 'Suggesting Mode' or run AI Rewrite to record suggestions.",
+                    self._changes_container,
+                )
+                empty_lbl.setWordWrap(True)
+                empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty_color = "#94a3b8" if self._is_dark else "#6b7280"
+                empty_lbl.setStyleSheet(f"color: {empty_color}; padding: 24px 12px;")
+                self._changes_layout.addWidget(empty_lbl)
+                self._changes_layout.addStretch(1)
+            else:
+                for change in valid:
+                    card = self._create_change_card(change)
+                    self._changes_layout.addWidget(card)
+                    self._change_card_entries.append(
+                        {
+                            "key": self._track_change_key(change),
+                            "card": card,
+                            "snippet_lbl": card._snippet_lbl,
+                            "snippet_text": card._snippet_lbl.text(),
+                            "dt_lbl": card._dt_lbl,
+                            "dt_text": card._dt_lbl.text(),
+                        }
+                    )
+                self._changes_layout.addStretch(1)
+            self._rendered_changes_sig = self._track_changes_signature(valid)
+            self._changes_ui_dirty = False
+        finally:
+            self._changes_container.setUpdatesEnabled(True)
 
     def _create_change_card(self, change: dict) -> QFrame:
         cid = str(change.get("changeId") or change.get("id") or "")
@@ -747,14 +884,6 @@ class CommentsReviewDock(QDockWidget):
 
         card = QFrame(self._changes_container)
         card.setObjectName("trackChangeCard")
-        if self._is_dark:
-            card.setStyleSheet(
-                "QFrame#trackChangeCard { border: 1px solid #334155; border-radius: 6px; background-color: #1e293b; }"
-            )
-        else:
-            card.setStyleSheet(
-                "QFrame#trackChangeCard { border: 1px solid #d1d5db; border-radius: 6px; }"
-            )
         layout = QVBoxLayout(card)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -764,68 +893,27 @@ class CommentsReviewDock(QDockWidget):
         hdr.setSpacing(6)
 
         badge = QLabel("DELETED" if is_del else "INSERTED", card)
-        if self._is_dark:
-            if is_del:
-                badge.setStyleSheet(
-                    "background-color: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; "
-                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
-                )
-            else:
-                badge.setStyleSheet(
-                    "background-color: #14532d; color: #bbf7d0; border: 1px solid #166534; "
-                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
-                )
-        else:
-            if is_del:
-                badge.setStyleSheet(
-                    "background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; "
-                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
-                )
-            else:
-                badge.setStyleSheet(
-                    "background-color: #dcfce7; color: #166534; border: 1px solid #86efac; "
-                    "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
-                )
+        badge.setObjectName("tcBadgeDel" if is_del else "tcBadgeIns")
         hdr.addWidget(badge)
 
         author_lbl = QLabel(str(change.get("author") or "Reviewer"), card)
-        if self._is_dark:
-            author_lbl.setStyleSheet("color: #f1f5f9; font-weight: 600; font-size: 11px; border: none; background: transparent;")
-        else:
-            author_lbl.setStyleSheet("font-weight: 600; font-size: 11px;")
+        author_lbl.setObjectName("tcAuthor")
         hdr.addWidget(author_lbl)
         hdr.addStretch(1)
 
         dt = _format_short_date(str(change.get("date") or ""))
-        if dt:
-            dt_lbl = QLabel(dt, card)
-            dt_color = "#94a3b8" if self._is_dark else "#6b7280"
-            dt_lbl.setStyleSheet(f"color: {dt_color}; font-size: 10px; border: none; background: transparent;")
-            hdr.addWidget(dt_lbl)
+        dt_lbl = QLabel(dt, card)
+        dt_lbl.setObjectName("tcDate")
+        dt_lbl.setVisible(bool(dt))
+        hdr.addWidget(dt_lbl)
 
         layout.addLayout(hdr)
 
-        raw_text = str(change.get("text") or "").replace("\n", " ")
-        if len(raw_text) > 160:
-            snippet = raw_text[:157] + "..."
-        elif raw_text:
-            snippet = raw_text
-        else:
-            snippet = "(empty)"
-
+        snippet = self._format_tc_snippet(change.get("text"))
         snippet_lbl = QLabel(snippet, card)
+        snippet_lbl.setObjectName("tcSnippetDel" if is_del else "tcSnippetIns")
         snippet_lbl.setWordWrap(True)
         snippet_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        if self._is_dark:
-            if is_del:
-                snippet_lbl.setStyleSheet("color: #fca5a5; text-decoration: line-through; border: none; background: transparent;")
-            else:
-                snippet_lbl.setStyleSheet("color: #86efac; border: none; background: transparent;")
-        else:
-            if is_del:
-                snippet_lbl.setStyleSheet("color: #991b1b; text-decoration: line-through;")
-            else:
-                snippet_lbl.setStyleSheet("color: #166534;")
         layout.addWidget(snippet_lbl)
 
         act_row = QHBoxLayout()
@@ -833,42 +921,15 @@ class CommentsReviewDock(QDockWidget):
         act_row.setSpacing(6)
 
         jump_btn = QPushButton("Jump", card)
+        jump_btn.setObjectName("tcJumpBtn")
         accept_btn = QPushButton("Accept", card)
+        accept_btn.setObjectName("tcAcceptBtn")
         reject_btn = QPushButton("Reject", card)
+        reject_btn.setObjectName("tcRejectBtn")
 
         jump_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         accept_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        if self._is_dark:
-            jump_btn.setStyleSheet(
-                "QPushButton { background-color: #0f172a; color: #e2e8f0; "
-                "padding: 2px 8px; font-size: 11px; border-radius: 4px; border: 1px solid #475569; }"
-                "QPushButton:hover { background-color: #334155; }"
-            )
-            accept_btn.setStyleSheet(
-                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-                "background-color: #14532d; color: #bbf7d0; border: 1px solid #166534; }"
-                "QPushButton:hover { background-color: #166534; }"
-            )
-            reject_btn.setStyleSheet(
-                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-                "background-color: #7f1d1d; color: #fecaca; border: 1px solid #991b1b; }"
-                "QPushButton:hover { background-color: #991b1b; }"
-            )
-        else:
-            jump_btn.setStyleSheet(
-                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-                "border: 1px solid #d1d5db; }"
-            )
-            accept_btn.setStyleSheet(
-                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-                "background-color: #dcfce7; color: #166534; border: 1px solid #86efac; }"
-            )
-            reject_btn.setStyleSheet(
-                "QPushButton { padding: 2px 8px; font-size: 11px; border-radius: 4px; "
-                "background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }"
-            )
 
         jump_btn.clicked.connect(lambda _checked=False, c=cid: self.jumpToChange.emit(c))
         accept_btn.clicked.connect(
@@ -884,4 +945,6 @@ class CommentsReviewDock(QDockWidget):
         act_row.addStretch(1)
         layout.addLayout(act_row)
 
+        card._snippet_lbl = snippet_lbl
+        card._dt_lbl = dt_lbl
         return card

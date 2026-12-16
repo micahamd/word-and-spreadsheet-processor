@@ -1278,8 +1278,6 @@ body[data-theme='dark'] .sheet-break-band {
   text-decoration-color: var(--tc-ins-line);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 2px;
-  border-radius: 2px;
-  padding: 0 1px;
 }
 
 .tc-del {
@@ -1288,8 +1286,6 @@ body[data-theme='dark'] .sheet-break-band {
   text-decoration: line-through;
   text-decoration-color: var(--tc-del-line);
   text-decoration-thickness: 1.5px;
-  border-radius: 2px;
-  padding: 0 1px;
 }
 
 .comment-anchor {

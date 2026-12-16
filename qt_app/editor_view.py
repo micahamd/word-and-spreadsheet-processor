@@ -770,7 +770,9 @@ class WordDocumentTab(QWidget):
         self.statsUpdated.emit(stats if isinstance(stats, dict) else {})
 
     def _on_bridge_track_changes(self, changes: list) -> None:
-        self._track_changes = copy.deepcopy(list(changes or []))
+        self._track_changes = [
+            dict(c) for c in (changes or []) if isinstance(c, dict)
+        ]
         self.trackChangesUpdated.emit(list(self._track_changes))
 
     def _on_bridge_spellcheck_requested(self, words_json: str) -> None:

@@ -179,14 +179,28 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
       return tr.mapping.map(to);
     };
 
-    const resolveAdjacentInsertionChangeId = (doc: PMNode, pos: number, author: string): string | null => {
-      if (pos <= 1) return null;
+    const resolveAdjacentTrackMark = (
+      doc: PMNode,
+      pos: number,
+      markName: 'insertion' | 'deletion',
+      author: string,
+      preferSide: 'before' | 'after' = 'before'
+    ): { changeId: string; date: string } | null => {
+      if (pos < 1 || pos > doc.content.size) return null;
       const $pos = doc.resolve(pos);
-      const before = $pos.nodeBefore;
-      if (before && before.isText) {
-        const ins = before.marks.find((m) => m.type.name === 'insertion');
-        if (ins && (ins.attrs.author || '') === author && ins.attrs.changeId) {
-          return String(ins.attrs.changeId);
+      const sides =
+        preferSide === 'after'
+          ? [$pos.nodeAfter, $pos.nodeBefore]
+          : [$pos.nodeBefore, $pos.nodeAfter];
+      for (const candidate of sides) {
+        if (candidate && candidate.isText) {
+          const mark = candidate.marks.find((m) => m.type.name === markName);
+          if (mark && (mark.attrs.author || '') === author && mark.attrs.changeId) {
+            return {
+              changeId: String(mark.attrs.changeId),
+              date: String(mark.attrs.date || ''),
+            };
+          }
         }
       }
       return null;
@@ -225,11 +239,12 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
               );
             }
 
-            const reusedCid = from === to ? resolveAdjacentInsertionChangeId(state.doc, from, author) : null;
+            const reusedIns =
+              from === to ? resolveAdjacentTrackMark(state.doc, from, 'insertion', author, 'before') : null;
             const insMark = insType.create({
-              changeId: reusedCid || nextChangeId('ins'),
+              changeId: reusedIns ? reusedIns.changeId : nextChangeId('ins'),
               author,
-              date,
+              date: reusedIns ? reusedIns.date : date,
             });
 
             const targetParent = tr.doc.resolve(insertPos).parent;
@@ -326,19 +341,14 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
               } else if (isAlreadyDel) {
                 tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delFrom, tr.doc.content.size)))));
               } else {
-                // Reuse adjacent deletion ID if stepping backward across contiguous text
-                let delCid: string | null = null;
-                const afterNode = state.doc.resolve(delTo).nodeAfter;
-                if (afterNode && afterNode.isText) {
-                  const dm = afterNode.marks.find((m) => m.type === delType);
-                  if (dm && (dm.attrs.author || '') === author && dm.attrs.changeId) {
-                    delCid = String(dm.attrs.changeId);
-                  }
-                }
+                // Reuse adjacent deletion mark (changeId + date) if stepping backward across contiguous text
+                const reusedDel =
+                  resolveAdjacentTrackMark(state.doc, delTo, 'deletion', author, 'after') ||
+                  resolveAdjacentTrackMark(state.doc, delFrom, 'deletion', author, 'before');
                 const delMark = delType.create({
-                  changeId: delCid || nextChangeId('del'),
+                  changeId: reusedDel ? reusedDel.changeId : nextChangeId('del'),
                   author,
-                  date,
+                  date: reusedDel ? reusedDel.date : date,
                 });
                 tr.addMark(delFrom, delTo, delMark);
                 tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delFrom, tr.doc.content.size)))));
@@ -379,18 +389,13 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             } else if (isAlreadyDel) {
               tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delTo, tr.doc.content.size)))));
             } else {
-              let delCid: string | null = null;
-              const beforeNode = state.doc.resolve(delFrom).nodeBefore;
-              if (beforeNode && beforeNode.isText) {
-                const dm = beforeNode.marks.find((m) => m.type === delType);
-                if (dm && (dm.attrs.author || '') === author && dm.attrs.changeId) {
-                  delCid = String(dm.attrs.changeId);
-                }
-              }
+              const reusedDel =
+                resolveAdjacentTrackMark(state.doc, delFrom, 'deletion', author, 'before') ||
+                resolveAdjacentTrackMark(state.doc, delTo, 'deletion', author, 'after');
               const delMark = delType.create({
-                changeId: delCid || nextChangeId('del'),
+                changeId: reusedDel ? reusedDel.changeId : nextChangeId('del'),
                 author,
-                date,
+                date: reusedDel ? reusedDel.date : date,
               });
               tr.addMark(delFrom, delTo, delMark);
               tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(delTo, tr.doc.content.size)))));

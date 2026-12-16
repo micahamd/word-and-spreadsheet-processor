@@ -35,6 +35,7 @@ class NavigatorDock(QDockWidget):
         self.setMinimumWidth(220)
 
         self._outline: List[Dict[str, Any]] = []
+        self._outline_dirty: bool = False
         self._page_setup: Dict[str, Any] = {
             "page_size": "Letter",
             "orientation": "portrait",
@@ -109,6 +110,12 @@ class NavigatorDock(QDockWidget):
         self.setWidget(container)
         self._render_outline()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._outline_dirty:
+            self._render_outline()
+            self._outline_dirty = False
+
     def _on_item_activated(self, item: QListWidgetItem) -> None:
         raw_idx = item.data(_INDEX_ROLE)
         if raw_idx is None:
@@ -170,8 +177,15 @@ class NavigatorDock(QDockWidget):
 
     def update_outline(self, outline_list: List[Dict[str, Any]]) -> None:
         """Populate the outline list from editorAPI extractOutline() payloads."""
-        self._outline = list(outline_list) if isinstance(outline_list, list) else []
+        new_outline = list(outline_list) if isinstance(outline_list, list) else []
+        if new_outline == self._outline and not self._outline_dirty:
+            return
+        self._outline = new_outline
+        if not self.isVisible():
+            self._outline_dirty = True
+            return
         self._render_outline()
+        self._outline_dirty = False
 
     def update_stats(self, stats: Dict[str, Any]) -> None:
         """Update document statistics and optional page setup summary."""
@@ -183,13 +197,18 @@ class NavigatorDock(QDockWidget):
         paragraphs = int(stats.get("paragraphs") or 0)
         pages = max(1, int(stats.get("pages") or 1))
 
-        self._words_val.setText(f"{words:,}")
-        if chars_no_sp is not None:
-            self._chars_val.setText(f"{chars:,} ({int(chars_no_sp):,} no sp)")
-        else:
-            self._chars_val.setText(f"{chars:,}")
-        self._paras_val.setText(f"{paragraphs:,}")
-        self._pages_val.setText(f"{pages:,}")
+        words_txt = f"{words:,}"
+        if self._words_val.text() != words_txt:
+            self._words_val.setText(words_txt)
+        chars_txt = f"{chars:,} ({int(chars_no_sp):,} no sp)" if chars_no_sp is not None else f"{chars:,}"
+        if self._chars_val.text() != chars_txt:
+            self._chars_val.setText(chars_txt)
+        paras_txt = f"{paragraphs:,}"
+        if self._paras_val.text() != paras_txt:
+            self._paras_val.setText(paras_txt)
+        pages_txt = f"{pages:,}"
+        if self._pages_val.text() != pages_txt:
+            self._pages_val.setText(pages_txt)
 
         if any(k in stats for k in ("page_size", "orientation", "page_orientation", "margin", "page_margin")):
             self.update_page_setup(stats)
