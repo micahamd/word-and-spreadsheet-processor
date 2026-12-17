@@ -392,7 +392,6 @@ const editor = new Editor({
     content: [{ type: 'paragraph' }],
   },
   onUpdate: () => {
-    syncResolvedCommentDOM();
     if (!suppressDirty) {
       isDirty = true;
       notifyContentChanged();

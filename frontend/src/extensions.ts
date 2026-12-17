@@ -33,6 +33,60 @@ function transactionsInsertNodeTypes(transactions: readonly Transaction[], names
   return false;
 }
 
+function transactionsTouchNodeTypes(
+  transactions: readonly Transaction[],
+  names: Set<string>
+): boolean {
+  for (const tr of transactions) {
+    if (!tr.docChanged) continue;
+    if (!tr.steps || tr.steps.length === 0) return true;
+    for (let i = 0; i < tr.steps.length; i += 1) {
+      const step = tr.steps[i] as unknown as {
+        from?: unknown;
+        to?: unknown;
+        pos?: unknown;
+        slice?: { content?: PMFragment };
+      };
+      const stepDoc = tr.docs[i] || tr.before;
+      const hasRange = typeof step.from === 'number' && typeof step.to === 'number';
+      if (hasRange) {
+        const from = Math.max(0, Math.min(stepDoc.content.size, step.from as number));
+        const to = Math.max(from, Math.min(stepDoc.content.size, step.to as number));
+        const $from = stepDoc.resolve(from);
+        for (let d = $from.depth; d >= 1; d -= 1) {
+          if (names.has($from.node(d).type.name)) return true;
+        }
+        if (to > from) {
+          let hit = false;
+          stepDoc.nodesBetween(from, to, (node) => {
+            if (hit) return false;
+            if (names.has(node.type.name)) {
+              hit = true;
+              return false;
+            }
+            return true;
+          });
+          if (hit) return true;
+        }
+        if (step.slice && step.slice.content && sliceContainsNodeTypes(step.slice.content, names)) {
+          return true;
+        }
+      } else if (typeof step.pos === 'number') {
+        const pos = Math.max(0, Math.min(stepDoc.content.size, step.pos));
+        const nodeAtPos = stepDoc.nodeAt(pos);
+        if (nodeAtPos && names.has(nodeAtPos.type.name)) return true;
+        const $pos = stepDoc.resolve(pos);
+        for (let d = $pos.depth; d >= 1; d -= 1) {
+          if (names.has($pos.node(d).type.name)) return true;
+        }
+      } else {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function docHasNodeTypes(doc: PMNode, names: Set<string>): boolean {
   let found = false;
   doc.descendants((node) => {
@@ -423,7 +477,10 @@ class StyledTableView extends TableView {
   update(node: PMNode): boolean {
     const ok = super.update(node);
     if (ok) {
-      this.table.setAttribute('data-table-style', String(node.attrs?.tableStyle || 'modern'));
+      const nextStyle = String(node.attrs?.tableStyle || 'modern');
+      if (this.table.getAttribute('data-table-style') !== nextStyle) {
+        this.table.setAttribute('data-table-style', nextStyle);
+      }
     }
     return ok;
   }
@@ -1571,10 +1628,11 @@ export function syncResolvedCommentDOM(): void {
   let anyResolved = false;
   anchors.forEach((el) => {
     const cid = el.getAttribute('data-comment-id') || '';
-    if (cid && resolvedCommentIds.has(cid)) {
-      el.classList.add('resolved');
+    const wantResolved = Boolean(cid && resolvedCommentIds.has(cid));
+    if (wantResolved) {
+      if (!el.classList.contains('resolved')) el.classList.add('resolved');
       anyResolved = true;
-    } else {
+    } else if (el.classList.contains('resolved')) {
       el.classList.remove('resolved');
     }
   });
@@ -1891,7 +1949,7 @@ export const CaptionNumberingExtension = Extension.create({
           },
           apply(tr, prev, _oldState, newState) {
             if (!tr.docChanged) return prev;
-            if (!prev.active && !transactionsInsertNodeTypes([tr], CAPTION_NODE_NAMES)) {
+            if (!transactionsTouchNodeTypes([tr], CAPTION_NODE_NAMES)) {
               return prev;
             }
             return { active: docHasNodeTypes(newState.doc, CAPTION_NODE_NAMES) };
@@ -1901,6 +1959,7 @@ export const CaptionNumberingExtension = Extension.create({
           if (_captionNumberingLocked) return null;
           if (!captionNumberingPluginKey.getState(newState)?.active) return null;
           if (!transactions.some((tr) => tr.docChanged)) return null;
+          if (!transactionsTouchNodeTypes(transactions, CAPTION_NODE_NAMES)) return null;
 
           const counts: Record<string, number> = {};
           const captionMap = new Map<string, { label: CaptionLabel; number: number }>();
@@ -2718,11 +2777,25 @@ export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): v
     return;
   }
 
+function findFootnoteById(doc: PMNode, id: string): { pos: number; node: PMNode } | null {
+  if (!id) return null;
+  let found: { pos: number; node: PMNode } | null = null;
+  doc.descendants((node, pos) => {
+    if (found) return false;
+    if (node.type.name === 'footnote' && String(node.attrs.id || '') === id) {
+      found = { pos, node };
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
   const sig =
     `${editFootnoteId || ''}|` +
-    footnotes.map((n) => `${n.id}:f:${n.number}:${n.pos}:${n.text}`).join(';') +
+    footnotes.map((n) => `${n.id}:f:${n.number}:${n.text}`).join(';') +
     '|' +
-    endnotes.map((n) => `${n.id}:e:${n.number}:${n.pos}:${n.text}`).join(';');
+    endnotes.map((n) => `${n.id}:e:${n.number}:${n.text}`).join(';');
   if (sig === _lastFootnotesPanelSig && !panel.hidden && panel.childElementCount > 0) {
     return;
   }
@@ -2759,9 +2832,9 @@ export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): v
         ev.preventDefault();
         ev.stopPropagation();
         if ((view as unknown as { isDestroyed?: boolean }).isDestroyed) return;
-        const targetNode = view.state.doc.nodeAt(item.pos);
-        if (targetNode && targetNode.type.name === 'footnote') {
-          const tr = view.state.tr.setSelection(NodeSelection.create(view.state.doc, item.pos)).scrollIntoView();
+        const live = findFootnoteById(view.state.doc, item.id);
+        if (live) {
+          const tr = view.state.tr.setSelection(NodeSelection.create(view.state.doc, live.pos)).scrollIntoView();
           view.dispatch(tr);
           view.focus();
         }
@@ -2788,11 +2861,11 @@ export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): v
           if (committed) return;
           committed = true;
           const nextText = input.value.trim();
-          const curNode = view.state.doc.nodeAt(item.pos);
-          if (curNode && curNode.type.name === 'footnote') {
-            if (nextText !== String(curNode.attrs.text || '')) {
-              const tr = view.state.tr.setNodeMarkup(item.pos, undefined, {
-                ...curNode.attrs,
+          const live = findFootnoteById(view.state.doc, item.id);
+          if (live) {
+            if (nextText !== String(live.node.attrs.text || '')) {
+              const tr = view.state.tr.setNodeMarkup(live.pos, undefined, {
+                ...live.node.attrs,
                 text: nextText,
               });
               view.dispatch(tr);
@@ -2854,9 +2927,9 @@ export function syncFootnotesPanel(view: EditorView, editFootnoteId?: string): v
         ev.preventDefault();
         ev.stopPropagation();
         if ((view as unknown as { isDestroyed?: boolean }).isDestroyed) return;
-        const curNode = view.state.doc.nodeAt(item.pos);
-        if (curNode && curNode.type.name === 'footnote') {
-          const tr = view.state.tr.delete(item.pos, item.pos + curNode.nodeSize);
+        const live = findFootnoteById(view.state.doc, item.id);
+        if (live) {
+          const tr = view.state.tr.delete(live.pos, live.pos + live.node.nodeSize);
           view.dispatch(tr);
           view.focus();
         }
@@ -3075,7 +3148,7 @@ export const Footnote = Node.create({
   },
 });
 
-const footnoteNumberingPluginKey = new PluginKey<{ active: boolean }>('footnoteNumbering');
+const footnoteNumberingPluginKey = new PluginKey<{ active: boolean; version: number }>('footnoteNumbering');
 const FOOTNOTE_NODE_NAMES = new Set(['footnote']);
 
 export const FootnoteNumberingExtension = Extension.create({
@@ -3083,24 +3156,28 @@ export const FootnoteNumberingExtension = Extension.create({
 
   addProseMirrorPlugins() {
     return [
-      new Plugin<{ active: boolean }>({
+      new Plugin<{ active: boolean; version: number }>({
         key: footnoteNumberingPluginKey,
         state: {
           init(_config, instance) {
-            return { active: docHasNodeTypes(instance.doc, FOOTNOTE_NODE_NAMES) };
+            return { active: docHasNodeTypes(instance.doc, FOOTNOTE_NODE_NAMES), version: 0 };
           },
           apply(tr, prev, _oldState, newState) {
             if (!tr.docChanged) return prev;
-            if (!prev.active && !transactionsInsertNodeTypes([tr], FOOTNOTE_NODE_NAMES)) {
+            if (!transactionsTouchNodeTypes([tr], FOOTNOTE_NODE_NAMES)) {
               return prev;
             }
-            return { active: docHasNodeTypes(newState.doc, FOOTNOTE_NODE_NAMES) };
+            return {
+              active: docHasNodeTypes(newState.doc, FOOTNOTE_NODE_NAMES),
+              version: prev.version + 1,
+            };
           },
         },
         appendTransaction(transactions, _oldState, newState) {
           if (_captionNumberingLocked) return null;
           if (!footnoteNumberingPluginKey.getState(newState)?.active) return null;
           if (!transactions.some((tr) => tr.docChanged)) return null;
+          if (!transactionsTouchNodeTypes(transactions, FOOTNOTE_NODE_NAMES)) return null;
 
           let fnCount = 0;
           let enCount = 0;
@@ -3148,7 +3225,9 @@ export const FootnoteNumberingExtension = Extension.create({
           syncFootnotesPanel(editorView);
           return {
             update(view, prevState) {
-              if (!view.state.doc.eq(prevState.doc)) {
+              const prevVer = footnoteNumberingPluginKey.getState(prevState)?.version ?? -1;
+              const nextVer = footnoteNumberingPluginKey.getState(view.state)?.version ?? -1;
+              if (prevVer !== nextVer) {
                 syncFootnotesPanel(view);
               }
             },
@@ -3195,8 +3274,7 @@ function tocEntriesEqual(a: unknown, b: TocEntry[]): boolean {
     if (
       !left ||
       Number(left.level) !== right.level ||
-      String(left.text || '') !== right.text ||
-      Number(left.pos) !== right.pos
+      String(left.text || '') !== right.text
     ) {
       return false;
     }
@@ -3362,7 +3440,8 @@ export const TocBlock = Node.create({
           return;
         }
 
-        for (const entry of entries) {
+        for (let entryIdx = 0; entryIdx < entries.length; entryIdx += 1) {
+          const entry = entries[entryIdx];
           const lvl = Math.max(1, Math.min(6, Number(entry.level) || 1));
           const row = document.createElement('button');
           row.type = 'button';
@@ -3376,7 +3455,8 @@ export const TocBlock = Node.create({
 
           const textSpan = document.createElement('span');
           textSpan.className = 'toc-entry-text';
-          textSpan.textContent = String(entry.text || `(Heading ${lvl})`);
+          const entryLabel = String(entry.text || `(Heading ${lvl})`);
+          textSpan.textContent = entryLabel;
 
           row.appendChild(lvlBadge);
           row.appendChild(textSpan);
@@ -3384,7 +3464,15 @@ export const TocBlock = Node.create({
             ev.preventDefault();
             ev.stopPropagation();
             const { doc } = editor.view.state;
-            const targetPos = Math.max(0, Math.min(doc.content.size, Number(entry.pos) + 1));
+            const liveEntries = collectTocEntries(doc, maxLevel);
+            let matched = liveEntries[entryIdx];
+            if (!matched || matched.level !== lvl || matched.text !== entryLabel) {
+              matched =
+                liveEntries.find((e) => e.level === lvl && e.text === entryLabel) ||
+                liveEntries[entryIdx];
+            }
+            const livePos = matched ? matched.pos : Number(entry.pos);
+            const targetPos = Math.max(0, Math.min(doc.content.size, livePos + 1));
             try {
               const $pos = doc.resolve(targetPos);
               const tr = editor.view.state.tr.setSelection(TextSelection.near($pos)).scrollIntoView();
@@ -3393,7 +3481,7 @@ export const TocBlock = Node.create({
             } catch {
               // Ignore invalid pos
             }
-            const domTarget = editor.view.nodeDOM(Number(entry.pos)) as HTMLElement | null;
+            const domTarget = editor.view.nodeDOM(livePos) as HTMLElement | null;
             domTarget?.scrollIntoView({ behavior: 'smooth', block: 'start' });
           });
 
@@ -3407,8 +3495,16 @@ export const TocBlock = Node.create({
         dom,
         update(updatedNode) {
           if (updatedNode.type !== currentNode.type) return false;
+          const sameTitle = String(updatedNode.attrs.title || '') === String(currentNode.attrs.title || '');
+          const sameMax = Number(updatedNode.attrs.maxLevel || 3) === Number(currentNode.attrs.maxLevel || 3);
+          const sameEntries = tocEntriesEqual(
+            currentNode.attrs.entries,
+            Array.isArray(updatedNode.attrs.entries) ? (updatedNode.attrs.entries as TocEntry[]) : []
+          );
           currentNode = updatedNode;
-          sync(currentNode);
+          if (!sameTitle || !sameMax || !sameEntries) {
+            sync(currentNode);
+          }
           return true;
         },
         selectNode() {
@@ -3432,6 +3528,7 @@ export const TocBlock = Node.create({
 
 const tocSyncPluginKey = new PluginKey<{ active: boolean }>('tocSync');
 const TOC_NODE_NAMES = new Set(['tocBlock']);
+const TOC_WATCH_NAMES = new Set(['tocBlock', 'heading']);
 
 export const TocSyncExtension = Extension.create({
   name: 'tocSync',
@@ -3446,7 +3543,7 @@ export const TocSyncExtension = Extension.create({
           },
           apply(tr, prev, _oldState, newState) {
             if (!tr.docChanged) return prev;
-            if (!prev.active && !transactionsInsertNodeTypes([tr], TOC_NODE_NAMES)) {
+            if (!transactionsTouchNodeTypes([tr], TOC_NODE_NAMES)) {
               return prev;
             }
             return { active: docHasNodeTypes(newState.doc, TOC_NODE_NAMES) };
@@ -3456,6 +3553,7 @@ export const TocSyncExtension = Extension.create({
           if (_captionNumberingLocked) return null;
           if (!tocSyncPluginKey.getState(newState)?.active) return null;
           if (!transactions.some((tr) => tr.docChanged)) return null;
+          if (!transactionsTouchNodeTypes(transactions, TOC_WATCH_NAMES)) return null;
 
           const updates: Array<{ pos: number; attrs: Record<string, unknown> }> = [];
           newState.doc.descendants((node, pos) => {

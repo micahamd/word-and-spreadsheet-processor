@@ -39,6 +39,7 @@ interface PageRange {
 }
 
 interface AutoBreakSpec {
+  blockIndex: number;
   pos: number;
   endingPage: number;
   startingPage: number;
@@ -87,6 +88,16 @@ let resizeDebounceId: number | null = null;
 let isDispatchingPagination = false;
 let suppressResizeUntil = 0;
 let lastSignature = '';
+let lastBlockHeights: number[] = [];
+let lastBlockChildCount = 0;
+let lastSetupKey = '';
+let dirtyBlockIndices: Set<number> | null = null;
+
+function resetPaginationCache(): void {
+  dirtyBlockIndices = null;
+  lastSetupKey = '';
+  lastSignature = '';
+}
 
 export function setViewMode(mode: 'print' | 'continuous'): void {
   currentViewMode = mode === 'continuous' ? 'continuous' : 'print';
@@ -116,6 +127,7 @@ export function getCurrentPage(selectionPos: number): number {
 export function refreshPagination(view?: EditorView): void {
   const target = view || activeEditorView;
   if (!target || (target as unknown as { isDestroyed?: boolean }).isDestroyed) return;
+  resetPaginationCache();
   scheduleMeasure(target);
 }
 
@@ -202,6 +214,24 @@ function updateExplicitBreakDOM(
 // Measurement & Decoration Update
 // ---------------------------------------------------------------------------
 
+function measureBlockHeight(
+  domNode: HTMLElement,
+  marginsCache: Map<string, { mt: number; mb: number }>
+): number {
+  const styleAttr = domNode.getAttribute('style') || '';
+  const key = `${domNode.tagName}|${domNode.className}|${styleAttr}`;
+  let cached = marginsCache.get(key);
+  if (!cached) {
+    const style = window.getComputedStyle(domNode);
+    cached = {
+      mt: parseFloat(style.marginTop) || 0,
+      mb: parseFloat(style.marginBottom) || 0,
+    };
+    marginsCache.set(key, cached);
+  }
+  return domNode.offsetHeight + cached.mt + cached.mb;
+}
+
 function measureAndUpdate(view: EditorView): void {
   if (!view || (view as unknown as { isDestroyed?: boolean }).isDestroyed) return;
   const opts = activeOptions;
@@ -221,57 +251,105 @@ function measureAndUpdate(view: EditorView): void {
   const marginLeftKey = setup.margin_left_in ?? '';
   const marginRightKey = setup.margin_right_in ?? '';
 
+  const setupKey = [
+    currentViewMode,
+    pageSize,
+    baseOrientation,
+    String(baseColumns),
+    margin,
+    String(setup.margin_top_in),
+    String(setup.margin_bottom_in),
+    String(marginLeftKey),
+    String(marginRightKey),
+    diffFirstPage ? '1' : '0',
+    headerText,
+    footerText,
+    showPageNumbers ? '1' : '0',
+  ].join('|');
+
+  const { doc } = view.state;
+  const defaultMarginsCache = new Map<string, { mt: number; mb: number }>();
+
+  // O(1) same-height fast path: if child count matches, setup is unchanged,
+  // and every touched top-level block kept its exact pixel height, pagination
+  // breaks and break signatures cannot change.
+  if (
+    dirtyBlockIndices !== null &&
+    dirtyBlockIndices.size > 0 &&
+    setupKey === lastSetupKey &&
+    doc.childCount === lastBlockChildCount &&
+    lastBlockHeights.length === doc.childCount &&
+    lastSignature !== ''
+  ) {
+    let canFastSkip = true;
+    for (const idx of dirtyBlockIndices) {
+      if (idx < 0 || idx >= doc.childCount) {
+        canFastSkip = false;
+        break;
+      }
+      const childNode = doc.child(idx);
+      if (childNode.type.name === 'pageBreak' || childNode.type.name === 'sectionBreak') {
+        canFastSkip = false;
+        break;
+      }
+      let offset = 0;
+      for (let i = 0; i < idx; i += 1) {
+        offset += doc.child(i).nodeSize;
+      }
+      const domNode = view.nodeDOM(offset);
+      if (!(domNode instanceof HTMLElement)) {
+        canFastSkip = false;
+        break;
+      }
+      const h = measureBlockHeight(domNode, defaultMarginsCache);
+      if (h !== lastBlockHeights[idx]) {
+        canFastSkip = false;
+        break;
+      }
+    }
+    if (canFastSkip) {
+      dirtyBlockIndices.clear();
+      return;
+    }
+  }
+
   let activeOrientation: 'portrait' | 'landscape' = baseOrientation;
   let activeColumns: 1 | 2 | 3 = baseColumns;
   let bodyHeight = computeBodyHeight(pageSize, activeOrientation, margin, setup);
 
   const breaks: AutoBreakSpec[] = [];
   const pageRanges: PageRange[] = [];
-  const secSlices: Array<{ from: number; to: number; cols: 1 | 2 | 3; orient: 'portrait' | 'landscape' }> = [];
+  const secSlices: Array<{ blockIndex: number; from: number; to: number; cols: 1 | 2 | 3; orient: 'portrait' | 'landscape' }> = [];
 
   let pageNum = 1;
   let acc = 0;
   let currentPageStart = 0;
-  const { doc } = view.state;
 
   // Phase 1 (DOM reads only): gather top-level block nodes, DOM heights, and break offsets.
   interface MeasuredBlock {
+    blockIndex: number;
     node: any;
     offset: number;
     domNode: Node | null;
     blockH: number;
   }
   const measuredBlocks: MeasuredBlock[] = [];
-  const defaultMarginsCache = new Map<string, { mt: number; mb: number }>();
-  doc.forEach((node, offset) => {
+  const nextBlockHeights: number[] = [];
+  doc.forEach((node, offset, blockIndex) => {
     const typeName = node.type.name;
     const domNode = view.nodeDOM(offset);
     let blockH = 0;
     if (typeName !== 'pageBreak' && typeName !== 'sectionBreak' && domNode instanceof HTMLElement) {
-      let mt = 0;
-      let mb = 0;
-      if (!domNode.hasAttribute('style')) {
-        const key = `${domNode.tagName}|${domNode.className}`;
-        let cached = defaultMarginsCache.get(key);
-        if (!cached) {
-          const style = window.getComputedStyle(domNode);
-          cached = {
-            mt: parseFloat(style.marginTop) || 0,
-            mb: parseFloat(style.marginBottom) || 0,
-          };
-          defaultMarginsCache.set(key, cached);
-        }
-        mt = cached.mt;
-        mb = cached.mb;
-      } else {
-        const style = window.getComputedStyle(domNode);
-        mt = parseFloat(style.marginTop) || 0;
-        mb = parseFloat(style.marginBottom) || 0;
-      }
-      blockH = domNode.offsetHeight + mt + mb;
+      blockH = measureBlockHeight(domNode, defaultMarginsCache);
     }
-    measuredBlocks.push({ node, offset, domNode, blockH });
+    nextBlockHeights.push(blockH);
+    measuredBlocks.push({ blockIndex, node, offset, domNode, blockH });
   });
+
+  lastBlockHeights = nextBlockHeights;
+  lastBlockChildCount = doc.childCount;
+  lastSetupKey = setupKey;
+  dirtyBlockIndices = new Set<number>();
 
   const explicitUpdates: Array<{
     domNode: Node | null;
@@ -283,7 +361,7 @@ function measureAndUpdate(view: EditorView): void {
   }> = [];
 
   for (const item of measuredBlocks) {
-    const { node, offset, domNode, blockH } = item;
+    const { blockIndex, node, offset, domNode, blockH } = item;
     const typeName = node.type.name;
 
     if (typeName === 'pageBreak' || typeName === 'sectionBreak') {
@@ -321,6 +399,7 @@ function measureAndUpdate(view: EditorView): void {
 
     if (activeColumns !== baseColumns || activeOrientation !== baseOrientation) {
       secSlices.push({
+        blockIndex,
         from: offset,
         to: offset + node.nodeSize,
         cols: activeColumns,
@@ -335,6 +414,7 @@ function measureAndUpdate(view: EditorView): void {
           const fillerPx = Math.max(0, effectiveBodyHeight - acc);
           const showBreakPageNum = showPageNumbers && !(diffFirstPage && pageNum === 1);
           breaks.push({
+            blockIndex,
             pos: offset,
             endingPage: pageNum,
             startingPage: pageNum + 1,
@@ -403,29 +483,19 @@ function measureAndUpdate(view: EditorView): void {
   currentPageRanges = pageRanges;
 
   const breaksSig = breaks
-    .map((b) => `${b.pos}:${b.endingPage}:${Math.round(b.fillerPx)}`)
+    .map((b) => `${b.blockIndex}:${b.endingPage}:${Math.round(b.fillerPx)}`)
     .join(',');
-  const secSig = secSlices.map((s) => `${s.from}-${s.to}:${s.cols}:${s.orient}`).join(',');
+  const secSig = secSlices.map((s) => `${s.blockIndex}:${s.cols}:${s.orient}`).join(',');
   const signature = [
-    currentViewMode,
-    pageSize,
-    baseOrientation,
-    String(baseColumns),
-    margin,
-    String(setup.margin_top_in),
-    String(setup.margin_bottom_in),
-    String(marginLeftKey),
-    String(marginRightKey),
-    diffFirstPage ? '1' : '0',
-    headerText,
-    footerText,
-    showPageNumbers ? '1' : '0',
+    setupKey,
     String(pageCount),
     breaksSig,
     secSig,
   ].join('|');
 
-  if (signature === lastSignature) {
+  const curDecos = paginationPluginKey.getState(view.state)?.decorations;
+  const missingWidgets = breaks.length > 0 && (!curDecos || curDecos === DecorationSet.empty);
+  if (signature === lastSignature && !missingWidgets) {
     return;
   }
   lastSignature = signature;
@@ -434,7 +504,7 @@ function measureAndUpdate(view: EditorView): void {
     Decoration.widget(b.pos, () => createAutoBreakDOM(b), {
       side: -1,
       ignoreSelection: true,
-      key: `auto-break-${b.endingPage}-${b.pos}-${Math.round(b.fillerPx)}-${b.showPageNumbers ? 1 : 0}-${b.headerText}|${b.footerText}`,
+      key: `auto-break-${b.endingPage}-${b.blockIndex}-${Math.round(b.fillerPx)}-${b.showPageNumbers ? 1 : 0}-${b.headerText}|${b.footerText}`,
     })
   );
   const nodeDecos = secSlices.map((s) =>
@@ -480,7 +550,7 @@ function scheduleMeasure(view: EditorView): void {
   });
 }
 
-function scheduleMeasureDebounced(view: EditorView, delayMs = 120): void {
+function scheduleMeasureDebounced(view: EditorView, delayMs = 350): void {
   if (typingDebounceId !== null) {
     window.clearTimeout(typingDebounceId);
   }
@@ -527,15 +597,61 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
               pageCount: 1,
             };
           },
-          apply(tr, prev) {
+          apply(tr, prev, oldState, newState) {
             const meta = tr.getMeta(paginationPluginKey) as PaginationPluginState | undefined;
             if (meta) {
               return meta;
             }
             if (tr.docChanged) {
+              const mappedRanges = prev.pageRanges.map((r) => ({
+                page: r.page,
+                from: r.from > 0 ? tr.mapping.map(r.from, 1) : 0,
+                to: tr.mapping.map(r.to, 1),
+              }));
+              currentPageRanges = mappedRanges;
+
+              if (tr.doc.childCount !== oldState.doc.childCount) {
+                dirtyBlockIndices = null;
+              } else if (dirtyBlockIndices !== null) {
+                for (let i = 0; i < tr.steps.length; i += 1) {
+                  const stepAny = tr.steps[i] as unknown as { from?: unknown; to?: unknown; pos?: unknown };
+                  const rest = tr.mapping.slice(i);
+                  let rawFrom = -1;
+                  let rawTo = -1;
+                  if (typeof stepAny.from === 'number' && typeof stepAny.to === 'number') {
+                    rawFrom = stepAny.from;
+                    rawTo = stepAny.to;
+                  } else if (typeof stepAny.pos === 'number') {
+                    rawFrom = stepAny.pos;
+                    rawTo = stepAny.pos;
+                  } else {
+                    dirtyBlockIndices = null;
+                    break;
+                  }
+                  const mFrom = Math.max(0, Math.min(newState.doc.content.size, rest.map(rawFrom, -1)));
+                  const mTo = Math.max(0, Math.min(newState.doc.content.size, rest.map(rawTo, 1)));
+                  const $a = newState.doc.resolve(Math.min(mFrom, mTo));
+                  const $b = newState.doc.resolve(Math.max(mFrom, mTo));
+                  if ($a.depth < 1 || $b.depth < 1) {
+                    dirtyBlockIndices = null;
+                    break;
+                  }
+                  const lo = Math.min($a.index(0), $b.index(0));
+                  const hi = Math.max($a.index(0), $b.index(0));
+                  for (let k = lo; k <= hi; k += 1) {
+                    dirtyBlockIndices.add(k);
+                  }
+                  if (dirtyBlockIndices.size > 4) {
+                    dirtyBlockIndices = null;
+                    break;
+                  }
+                }
+              }
+
               return {
                 ...prev,
                 decorations: prev.decorations.map(tr.mapping, tr.doc),
+                pageRanges: mappedRanges,
               };
             }
             return prev;
@@ -550,7 +666,7 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
 
         view(editorView) {
           activeEditorView = editorView;
-          lastSignature = '';
+          resetPaginationCache();
 
           let resizeObserver: ResizeObserver | null = null;
           if (typeof ResizeObserver !== 'undefined') {
@@ -561,6 +677,7 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
                 if (target && target.closest?.('[data-pagination-widget="true"]')) {
                   continue;
                 }
+                resetPaginationCache();
                 if (resizeDebounceId !== null) {
                   window.clearTimeout(resizeDebounceId);
                 }
@@ -579,7 +696,7 @@ export const PaginationExtension = Extension.create<PaginationOptions>({
           return {
             update(view, prevState) {
               if (!view.state.doc.eq(prevState.doc)) {
-                scheduleMeasureDebounced(view, 120);
+                scheduleMeasureDebounced(view, 350);
               }
             },
             destroy() {
