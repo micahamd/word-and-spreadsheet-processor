@@ -397,28 +397,26 @@ const editor = new Editor({
       notifyContentChanged();
     }
     emitDocumentDerivedUpdates(false);
-    syncRulerFromEditor();
   },
   onSelectionUpdate: () => {
-    if (selectionFrame) return;
-    selectionFrame = window.requestAnimationFrame(() => {
-      selectionFrame = 0;
-      if (editor.isDestroyed) return;
-      updatePageCountEstimate();
-      emitSelectionState();
-      updateFloatingImageBar();
-      updateFloatingShapeBar();
-      updateFloatingLinkBar();
-      syncRulerFromEditor();
-    });
+    scheduleSelectionUiSync();
   },
 });
 
+function findCurrentParaAttrs(): Record<string, unknown> | null {
+  const { $from } = editor.state.selection;
+  for (let d = $from.depth; d >= 1; d -= 1) {
+    const anc = $from.node(d);
+    if (anc.type.name === 'heading' || anc.type.name === 'paragraph') {
+      return (anc.attrs || {}) as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
 function syncRulerFromEditor(): void {
   if (typeof editor === 'undefined' || !editor) return;
-  const paraAttrs = editor.isActive('heading')
-    ? editor.getAttributes('heading')
-    : editor.getAttributes('paragraph');
+  const paraAttrs = findCurrentParaAttrs();
   const leftIndent = Number(paraAttrs?.leftIndent) || 0;
   const firstLineIndent = Number(paraAttrs?.firstLineIndent) || 0;
   const tabStops = Array.isArray(paraAttrs?.tabStops) ? paraAttrs.tabStops : [];
@@ -611,16 +609,34 @@ function applyPageSetupToDOM(setup: Partial<PageSetup>): void {
   syncRulerFromEditor();
 }
 
+let lastSinglePageAttr = '';
+let lastPageNumDisplay = '';
+let lastPageNumText = '';
+
 function updatePageCountEstimate(): void {
   const totalPages = Math.max(1, getPageCount());
-  pageSheetEl?.setAttribute('data-single-page', totalPages === 1 ? 'true' : 'false');
+  const singleAttr = totalPages === 1 ? 'true' : 'false';
+  if (pageSheetEl && singleAttr !== lastSinglePageAttr) {
+    pageSheetEl.setAttribute('data-single-page', singleAttr);
+    lastSinglePageAttr = singleAttr;
+  }
   if (!pageNumberIndicatorEl) return;
   if (!currentPageSetup.show_page_numbers || (currentPageSetup.different_first_page && totalPages === 1)) {
-    pageNumberIndicatorEl.style.display = 'none';
+    if (lastPageNumDisplay !== 'none') {
+      pageNumberIndicatorEl.style.display = 'none';
+      lastPageNumDisplay = 'none';
+    }
     return;
   }
-  pageNumberIndicatorEl.style.display = '';
-  pageNumberIndicatorEl.textContent = totalPages > 1 ? `Page ${totalPages} of ${totalPages}` : 'Page 1';
+  if (lastPageNumDisplay !== '') {
+    pageNumberIndicatorEl.style.display = '';
+    lastPageNumDisplay = '';
+  }
+  const expectedText = totalPages > 1 ? `Page ${totalPages} of ${totalPages}` : 'Page 1';
+  if (expectedText !== lastPageNumText) {
+    pageNumberIndicatorEl.textContent = expectedText;
+    lastPageNumText = expectedText;
+  }
 }
 
 function setZoom(pct: number): number {
@@ -816,36 +832,66 @@ function extractStats(): {
   pages: number;
   currentPage: number;
 } {
-  let fullText = '';
-  let hasBlock = false;
+  let words = 0;
+  let chars = 0;
+  let charsNoSpaces = 0;
   let paragraphs = 0;
+  let hasBlock = false;
+  let inWord = false;
+  let lastCharWasNewline = false;
+
   editor.state.doc.descendants((node) => {
     if (node.type.name === 'paragraph' || node.type.name === 'heading') {
       paragraphs += 1;
     }
     if (node.isTextblock) {
-      if (hasBlock && fullText.length > 0 && !fullText.endsWith('\n')) {
-        fullText += '\n';
+      if (hasBlock && chars > 0 && !lastCharWasNewline) {
+        chars += 1;
+        lastCharWasNewline = true;
+        inWord = false;
       }
       hasBlock = true;
       return true;
     }
     if (node.isText && node.text) {
       if (!node.marks.some((m) => m.type.name === 'deletion')) {
-        fullText += node.text;
+        const txt = node.text;
+        const len = txt.length;
+        chars += len;
+        for (let i = 0; i < len; i += 1) {
+          const code = txt.charCodeAt(i);
+          const isWs =
+            code === 32 ||
+            code === 9 ||
+            code === 10 ||
+            code === 13 ||
+            code === 160 ||
+            (code > 127 && /\s/.test(txt[i]));
+          if (isWs) {
+            inWord = false;
+          } else {
+            charsNoSpaces += 1;
+            if (!inWord) {
+              words += 1;
+              inWord = true;
+            }
+          }
+        }
+        if (len > 0) {
+          lastCharWasNewline = txt.charCodeAt(len - 1) === 10;
+        }
       }
       return true;
     }
     if (node.isInline && !node.isText) {
-      fullText += ' ';
+      chars += 1;
+      lastCharWasNewline = false;
+      inWord = false;
       return false;
     }
     return true;
   });
-  const trimmed = fullText.trim();
-  const words = trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0;
-  const chars = fullText.length;
-  const charsNoSpaces = fullText.replace(/\s+/g, '').length;
+
   const pages = Math.max(1, getPageCount());
   const currentPage = Math.min(pages, Math.max(1, getCurrentPage(editor.state.selection.from)));
   return {
@@ -858,15 +904,185 @@ function extractStats(): {
   };
 }
 
+function hasLinkMarkNearCursor(): boolean {
+  const { state } = editor;
+  const linkType = state.schema.marks.link;
+  if (!linkType) return false;
+  const { selection } = state;
+  const { $from } = selection;
+  const marks = state.storedMarks ?? $from.marks();
+  if (marks.some((m) => m.type === linkType)) return true;
+  if ($from.nodeBefore?.marks.some((m) => m.type === linkType)) return true;
+  if ($from.nodeAfter?.marks.some((m) => m.type === linkType)) return true;
+  if (!selection.empty && state.doc.rangeHasMark(selection.from, selection.to, linkType)) {
+    return true;
+  }
+  return false;
+}
+
+function inspectSelectionContext(): {
+  bulletList: boolean;
+  orderedList: boolean;
+  taskList: boolean;
+  blockquote: boolean;
+  codeBlock: boolean;
+  inTable: boolean;
+  tableStyle: string;
+  headingLevel: number;
+  paraAttrs: Record<string, unknown> | null;
+  blockTextAlign: string | null;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  code: boolean;
+  superscript: boolean;
+  subscript: boolean;
+  color: string | null;
+  fontFamily: string | null;
+  fontSize: string | null;
+  highlight: string | null;
+} {
+  const { state } = editor;
+  const { selection } = state;
+  const { $from, from, to } = selection;
+
+  let bulletList = false;
+  let orderedList = false;
+  let taskList = false;
+  let blockquote = false;
+  let codeBlock = false;
+  let inTable = false;
+  let tableStyle = 'modern';
+  let headingLevel = 0;
+  let paraAttrs: Record<string, unknown> | null = null;
+  let blockTextAlign: string | null = null;
+
+  for (let d = $from.depth; d >= 1; d -= 1) {
+    const anc = $from.node(d);
+    const name = anc.type.name;
+    if (name === 'bulletList') bulletList = true;
+    else if (name === 'orderedList') orderedList = true;
+    else if (name === 'taskList') taskList = true;
+    else if (name === 'blockquote') blockquote = true;
+    else if (name === 'codeBlock') codeBlock = true;
+    else if (name === 'table' && !inTable) {
+      inTable = true;
+      tableStyle = String(anc.attrs?.tableStyle || 'modern');
+    } else if (name === 'heading') {
+      if (!headingLevel) headingLevel = Number(anc.attrs?.level || 0);
+      if (!paraAttrs) paraAttrs = (anc.attrs || {}) as Record<string, unknown>;
+    } else if (name === 'paragraph' && !paraAttrs) {
+      paraAttrs = (anc.attrs || {}) as Record<string, unknown>;
+    }
+    if (blockTextAlign === null && typeof anc.attrs?.textAlign === 'string' && anc.attrs.textAlign) {
+      blockTextAlign = anc.attrs.textAlign;
+    }
+  }
+
+  let activeMarks = state.storedMarks;
+  if (!activeMarks) {
+    if (selection.empty) {
+      activeMarks = $from.marks();
+    } else if ($from.parentOffset < $from.parent.content.size && $from.nodeAfter?.isText) {
+      activeMarks = $from.nodeAfter.marks;
+    } else {
+      activeMarks = $from.marks();
+      if (from < to) {
+        let firstMarks = activeMarks;
+        let found = false;
+        state.doc.nodesBetween(from, to, (node) => {
+          if (found) return false;
+          if (node.isText) {
+            firstMarks = node.marks;
+            found = true;
+            return false;
+          }
+          return true;
+        });
+        activeMarks = firstMarks;
+      }
+    }
+  }
+
+  let bold = false;
+  let italic = false;
+  let underline = false;
+  let strike = false;
+  let code = false;
+  let superscript = false;
+  let subscript = false;
+  let color: string | null = null;
+  let fontFamily: string | null = null;
+  let fontSize: string | null = null;
+  let highlight: string | null = null;
+
+  for (const m of activeMarks) {
+    switch (m.type.name) {
+      case 'bold':
+        bold = true;
+        break;
+      case 'italic':
+        italic = true;
+        break;
+      case 'underline':
+        underline = true;
+        break;
+      case 'strike':
+        strike = true;
+        break;
+      case 'code':
+        code = true;
+        break;
+      case 'superscript':
+        superscript = true;
+        break;
+      case 'subscript':
+        subscript = true;
+        break;
+      case 'textStyle':
+        color = (m.attrs?.color as string) || null;
+        fontFamily = (m.attrs?.fontFamily as string) || null;
+        fontSize = (m.attrs?.fontSize as string) || null;
+        break;
+      case 'highlight':
+        highlight = (m.attrs?.color as string) || null;
+        break;
+      default:
+        break;
+    }
+  }
+
+  return {
+    bulletList,
+    orderedList,
+    taskList,
+    blockquote,
+    codeBlock,
+    inTable,
+    tableStyle,
+    headingLevel,
+    paraAttrs,
+    blockTextAlign,
+    bold,
+    italic,
+    underline,
+    strike,
+    code,
+    superscript,
+    subscript,
+    color,
+    fontFamily,
+    fontSize,
+    highlight,
+  };
+}
+
 function emitSelectionState(): void {
   const { from, to } = editor.state.selection;
   const marksInfo = inspectMarksAtCursor();
-  const linkInfo = getActiveLinkInfo();
-
-  const tsAttrs = editor.getAttributes('textStyle') || {};
-  const paraAttrs = editor.isActive('heading')
-    ? editor.getAttributes('heading')
-    : editor.getAttributes('paragraph');
+  const linkInfo = hasLinkMarkNearCursor() ? getActiveLinkInfo() : null;
+  const ctx = inspectSelectionContext();
 
   const selectedImg = getSelectedImageInfo();
   const inImage = Boolean(selectedImg);
@@ -878,46 +1094,45 @@ function emitSelectionState(): void {
   const shapeAlign = selectedShape ? String(selectedShape.attrs.align || 'center') : null;
   const shapeWrap = selectedShape ? String(selectedShape.attrs.wrap || 'block') : null;
 
-  const headingLevel = [1, 2, 3, 4, 5, 6].find((lvl) => editor.isActive('heading', { level: lvl })) || 0;
   const textAlign =
     (inImage && imageAlign) ||
     (inShape && shapeAlign) ||
-    ['left', 'center', 'right', 'justify'].find((al) => editor.isActive({ textAlign: al })) ||
+    ctx.blockTextAlign ||
     'left';
   const pageCount = Math.max(1, getPageCount());
   const currentPage = Math.min(pageCount, Math.max(1, getCurrentPage(from)));
 
   const statePayload: Record<string, unknown> = {
-    bold: editor.isActive('bold'),
-    italic: editor.isActive('italic'),
-    underline: editor.isActive('underline'),
-    strike: editor.isActive('strike'),
-    code: editor.isActive('code'),
-    superscript: editor.isActive('superscript'),
-    subscript: editor.isActive('subscript'),
+    bold: ctx.bold,
+    italic: ctx.italic,
+    underline: ctx.underline,
+    strike: ctx.strike,
+    code: ctx.code,
+    superscript: ctx.superscript,
+    subscript: ctx.subscript,
     link: Boolean(linkInfo),
     inLink: Boolean(linkInfo),
     linkHref: linkInfo ? linkInfo.href : null,
-    bulletList: editor.isActive('bulletList'),
-    orderedList: editor.isActive('orderedList'),
-    taskList: editor.isActive('taskList'),
-    blockquote: editor.isActive('blockquote'),
-    codeBlock: editor.isActive('codeBlock'),
-    inTable: editor.isActive('table'),
-    tableStyle: String(editor.getAttributes('table')?.tableStyle || 'modern'),
+    bulletList: ctx.bulletList,
+    orderedList: ctx.orderedList,
+    taskList: ctx.taskList,
+    blockquote: ctx.blockquote,
+    codeBlock: ctx.codeBlock,
+    inTable: ctx.inTable,
+    tableStyle: ctx.tableStyle,
     inImage,
     imageAlign,
     imageWrap,
     inShape,
     shapeAlign,
     shapeWrap,
-    headingLevel,
+    headingLevel: ctx.headingLevel,
     textAlign,
-    color: tsAttrs.color || null,
-    fontFamily: tsAttrs.fontFamily || null,
-    fontSize: tsAttrs.fontSize || null,
-    highlight: editor.getAttributes('highlight')?.color || null,
-    lineHeight: paraAttrs?.lineHeight ?? null,
+    color: ctx.color,
+    fontFamily: ctx.fontFamily,
+    fontSize: ctx.fontSize,
+    highlight: ctx.highlight,
+    lineHeight: ctx.paraAttrs?.lineHeight ?? null,
     trackChangesEnabled: Boolean(editor.storage.trackChanges?.enabled),
     canUndo: lastCanUndo,
     canRedo: lastCanRedo,
@@ -961,11 +1176,8 @@ function flushHeavyDocumentScans(): void {
   }
 }
 
-function emitDocumentDerivedUpdates(immediate = true): void {
-  if (selectionFrame) {
-    window.cancelAnimationFrame(selectionFrame);
-    selectionFrame = 0;
-  }
+function runSelectionUiSync(): void {
+  if (editor.isDestroyed) return;
   lastCanUndo = undoDepth(editor.state) > 0;
   lastCanRedo = redoDepth(editor.state) > 0;
   updatePageCountEstimate();
@@ -973,11 +1185,28 @@ function emitDocumentDerivedUpdates(immediate = true): void {
   updateFloatingImageBar();
   updateFloatingShapeBar();
   updateFloatingLinkBar();
+  syncRulerFromEditor();
+}
 
+function scheduleSelectionUiSync(): void {
+  if (selectionFrame) return;
+  selectionFrame = window.requestAnimationFrame(() => {
+    selectionFrame = 0;
+    runSelectionUiSync();
+  });
+}
+
+function emitDocumentDerivedUpdates(immediate = true): void {
   if (immediate) {
+    if (selectionFrame) {
+      window.cancelAnimationFrame(selectionFrame);
+      selectionFrame = 0;
+    }
+    runSelectionUiSync();
     flushHeavyDocumentScans();
     return;
   }
+  scheduleSelectionUiSync();
   if (derivedScanTimer !== null) {
     window.clearTimeout(derivedScanTimer);
   }
@@ -986,7 +1215,7 @@ function emitDocumentDerivedUpdates(immediate = true): void {
     if (!editor.isDestroyed) {
       flushHeavyDocumentScans();
     }
-  }, 300);
+  }, 500);
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,9 +1376,11 @@ function updateFloatingImageBar(): void {
   if (!imageBarEl) return;
   const info = getSelectedImageInfo();
   if (!info) {
-    imageBarEl.classList.add('hidden');
+    if (!imageBarEl.classList.contains('hidden')) {
+      imageBarEl.classList.add('hidden');
+      imageCaptionRowEl?.classList.add('hidden');
+    }
     imageCaptionEditorOpen = false;
-    imageCaptionRowEl?.classList.add('hidden');
     return;
   }
 
@@ -1368,9 +1599,11 @@ function updateFloatingShapeBar(): void {
   if (!shapeBarEl) return;
   const info = getSelectedShapeInfo();
   if (!info) {
-    shapeBarEl.classList.add('hidden');
+    if (!shapeBarEl.classList.contains('hidden')) {
+      shapeBarEl.classList.add('hidden');
+      shapeLabelRowEl?.classList.add('hidden');
+    }
     shapeLabelEditorOpen = false;
-    shapeLabelRowEl?.classList.add('hidden');
     return;
   }
 
@@ -1878,7 +2111,8 @@ function showFloatingLinkBar(anchorEl: HTMLElement | null, href: string, text: s
 
 function updateFloatingLinkBar(): void {
   if (!linkBarEl) return;
-  const info = getActiveLinkInfo();
+  if (linkBarEl.classList.contains('hidden') && !activeLinkAnchorEl) return;
+  const info = hasLinkMarkNearCursor() ? getActiveLinkInfo() : null;
   if (!info) {
     hideFloatingLinkBar();
     return;

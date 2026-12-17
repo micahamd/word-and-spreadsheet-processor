@@ -1,4 +1,5 @@
 """Private per-user recovery copies. A live window owns a lock per dirty tab."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -16,9 +17,19 @@ class Recovery:
         self.window = window
         self.folder = folder or Path.home() / ".markitdown_recovery"
         self.entries = {}
+        self._captured_revisions = {}
+        self._pending_futures = {}
+        self._closed = False
+        self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="np_recovery")
         self.timer = QTimer(window)
         self.timer.timeout.connect(self.snapshot)
         self.timer.start(45000)
+
+    def _report_worker_error(self, tab, msg: str) -> None:
+        if self._closed:
+            return
+        self._captured_revisions.pop(tab, None)
+        self.error(msg)
 
     def acquire(self, path):
         lock = QLockFile(str(path) + ".lock")
@@ -50,6 +61,13 @@ class Recovery:
             pass
 
     def forget(self, tab):
+        self._captured_revisions.pop(tab, None)
+        fut = self._pending_futures.pop(tab, None)
+        if fut is not None:
+            try:
+                fut.result(timeout=5.0)
+            except Exception:
+                pass
         entry = self.entries.pop(tab, None)
         if entry:
             path, lock = entry
@@ -104,8 +122,15 @@ class Recovery:
                 json.dumps(meta, ensure_ascii=False), encoding="utf8"), set())
             return
 
+        rev_token = (
+            getattr(tab, "_edit_revision", None),
+            tab.source_editor.document().revision(),
+        )
+        if tab in self.entries and self._captured_revisions.get(tab) == rev_token:
+            return
+
         def save(raw):
-            if self.entries.get(tab) != (path, lock) or not raw:
+            if self._closed or self.entries.get(tab) != (path, lock) or not raw:
                 return
             try:
                 stamp = getattr(tab, "saved_stamp", None)
@@ -116,21 +141,50 @@ class Recovery:
                     candidate = fp or src_fp
                     if candidate and str(candidate).lower().endswith(".docx"):
                         docx_baseline_path = str(candidate)
-                info = {
-                    "title": tab.tab_title,
-                    "payload": json.loads(raw),
-                    "file_path": fp,
-                    "source_file_path": src_fp,
-                    "default_save_ext": getattr(tab, "default_save_ext", ".docx") or ".docx",
-                    "saved_stamp": list(stamp) if stamp else None,
-                    "docx_baseline_path": docx_baseline_path,
-                }
-                if tab.source_editor.document().isModified():
-                    info["source"] = tab.source_editor.toPlainText()
-                save_atomic(path, lambda dest: Path(dest).write_text(
-                    json.dumps(info, ensure_ascii=False), encoding="utf8"), set())
+                title = tab.tab_title
+                default_save_ext = getattr(tab, "default_save_ext", ".docx") or ".docx"
+                saved_stamp = list(stamp) if stamp else None
+                source_text = (
+                    tab.source_editor.toPlainText()
+                    if tab.source_editor.document().isModified()
+                    else None
+                )
             except Exception as exc:
                 self.error(exc)
+                return
+
+            self._captured_revisions[tab] = rev_token
+
+            def _write_worker():
+                try:
+                    info = {
+                        "title": title,
+                        "payload": json.loads(raw),
+                        "file_path": fp,
+                        "source_file_path": src_fp,
+                        "default_save_ext": default_save_ext,
+                        "saved_stamp": saved_stamp,
+                        "docx_baseline_path": docx_baseline_path,
+                    }
+                    if source_text is not None:
+                        info["source"] = source_text
+                    save_atomic(
+                        path,
+                        lambda dest: Path(dest).write_text(
+                            json.dumps(info, ensure_ascii=False), encoding="utf8"
+                        ),
+                        set(),
+                    )
+                except Exception as exc:
+                    if not self._closed:
+                        QTimer.singleShot(
+                            0,
+                            self.window,
+                            lambda t=tab, m=str(exc): self._report_worker_error(t, m),
+                        )
+
+            if not self._closed:
+                self._pending_futures[tab] = self._io_executor.submit(_write_worker)
         tab._run_js("JSON.stringify(window.editorAPI.getPayload())", save)
 
     def offer(self):
@@ -236,6 +290,8 @@ class Recovery:
         return tab
 
     def close(self):
+        self._closed = True
         self.timer.stop()
         for tab in list(self.entries):
             self.forget(tab)
+        self._io_executor.shutdown(wait=True)

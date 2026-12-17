@@ -472,6 +472,7 @@ class WordDocumentTab(QWidget):
         self.default_save_ext: str = default_save_ext
         self.is_modified: bool = False
         self.is_ready: bool = False
+        self._edit_revision: int = 0
 
         self._is_closed: bool = False
         self._active_loops: List[QEventLoop] = []
@@ -730,6 +731,7 @@ class WordDocumentTab(QWidget):
         self.ready.emit()
 
     def _on_bridge_content_changed(self) -> None:
+        self._edit_revision += 1
         if not self.is_modified:
             self.is_modified = True
             self.modifiedChanged.emit(True)
@@ -1140,6 +1142,7 @@ class WordDocumentTab(QWidget):
         return self._cached_char_count
 
     def load_payload(self, payload: dict) -> None:
+        self._edit_revision += 1
         data = copy.deepcopy(dict(payload or {}))
         self._comments = copy.deepcopy(list(data.get("comments") or []))
         self._page_setup = {
@@ -1197,6 +1200,8 @@ class WordDocumentTab(QWidget):
 
     def set_dirty(self, dirty: bool) -> None:
         dirty_flag = bool(dirty)
+        if dirty_flag:
+            self._edit_revision += 1
         if not dirty_flag and self.is_ready:
             self._run_js("window.editorAPI && window.editorAPI.clearDirty();")
         self.is_modified = dirty_flag

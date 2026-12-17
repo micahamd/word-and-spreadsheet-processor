@@ -471,6 +471,7 @@ body {
   width: 100%;
   margin: 0;
   overflow: hidden;
+  contain: layout style;
 }
 
 .ProseMirror th,
@@ -801,6 +802,7 @@ body[data-theme='dark'] .sheet-break-band {
   align-items: center;
   cursor: grab;
   user-select: none;
+  contain: layout style;
 }
 
 .resizable-image-wrapper[data-align='left'] {
@@ -1103,6 +1105,7 @@ body[data-theme='dark'] .sheet-break-band {
   color: var(--page-fg);
   cursor: grab;
   user-select: none;
+  contain: layout style;
 }
 
 .shape-block-wrapper[data-align='left'] {
