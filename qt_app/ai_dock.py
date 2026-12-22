@@ -13,6 +13,7 @@ import inspect
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1395,6 +1396,107 @@ class _ViewportWidthFilter(QObject):
 # =============================================================================
 
 
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_AUTOLINK_RE = re.compile(
+    r"<(?:https?://[^\s<>]+|mailto:[^\s<>]+|[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)>"
+)
+
+
+def _escape_inline_markdown_html(segment: str) -> str:
+    """Escape '<' outside inline backtick spans and valid autolinks."""
+    if "<" not in segment:
+        return segment
+    runs_by_len: Dict[int, List[Tuple[int, int]]] = {}
+    all_runs: Dict[int, Tuple[int, int]] = {}
+    for m in re.finditer(r"`+", segment):
+        span = (m.start(), m.end())
+        ln = span[1] - span[0]
+        runs_by_len.setdefault(ln, []).append(span)
+        all_runs[span[0]] = span
+    run_cursor: Dict[int, int] = {}
+
+    out: List[str] = []
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch == "`":
+            span = all_runs[i]
+            ln = span[1] - span[0]
+            group = runs_by_len[ln]
+            idx = run_cursor.get(ln, 0)
+            while idx < len(group) and group[idx][0] <= i:
+                idx += 1
+            run_cursor[ln] = idx
+            if idx < len(group):
+                close_end = group[idx][1]
+                out.append(segment[i:close_end])
+                i = close_end
+                continue
+            out.append(segment[i:span[1]])
+            i = span[1]
+            continue
+        if ch == "<":
+            auto = _AUTOLINK_RE.match(segment, i)
+            if auto is not None:
+                out.append(auto.group(0))
+                i = auto.end()
+                continue
+            out.append("&lt;")
+            i += 1
+            continue
+        next_bt = segment.find("`", i)
+        next_lt = segment.find("<", i)
+        if next_bt == -1 and next_lt == -1:
+            out.append(segment[i:])
+            break
+        if next_bt == -1:
+            nxt = next_lt
+        elif next_lt == -1:
+            nxt = next_bt
+        else:
+            nxt = next_bt if next_bt < next_lt else next_lt
+        out.append(segment[i:nxt])
+        i = nxt
+    return "".join(out)
+
+
+def _escape_unsafe_markdown_html(text: str) -> str:
+    """Prevent Qt's md4c parser from swallowing text after raw HTML-like tags."""
+    if not text or "<" not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    parts: List[str] = []
+    plain_buf: List[str] = []
+    fence_char = ""
+    fence_len = 0
+
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        if fence_char:
+            parts.append(line)
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped):
+                fence_char = ""
+                fence_len = 0
+            continue
+        m = _FENCE_OPEN_RE.match(stripped)
+        if m:
+            delim, info = m.group(1), m.group(2)
+            if not (delim[0] == "`" and "`" in info):
+                if plain_buf:
+                    parts.append(_escape_inline_markdown_html("".join(plain_buf)))
+                    plain_buf.clear()
+                fence_char = delim[0]
+                fence_len = len(delim)
+                parts.append(line)
+                continue
+        plain_buf.append(line)
+
+    if plain_buf:
+        parts.append(_escape_inline_markdown_html("".join(plain_buf)))
+    return "".join(parts)
+
+
 class _MessageBodyView(QTextBrowser):
     """Auto-height Markdown/PlainText message body with zero excess blank space and zero clipping."""
 
@@ -1432,7 +1534,7 @@ class _MessageBodyView(QTextBrowser):
         self._raw_text = text or ""
         display_text = self._raw_text.rstrip()
         if self._text_format == Qt.TextFormat.MarkdownText:
-            self.document().setMarkdown(display_text)
+            self.document().setMarkdown(_escape_unsafe_markdown_html(display_text))
         else:
             self.document().setPlainText(display_text)
         self._last_doc_width = -1
@@ -1649,7 +1751,9 @@ class _MessageCard(QFrame):
                 lambda: self.applyCommentsRequested.emit(self._raw_content)
             )
             self.apply_comments_btn.setVisible(
-                not is_spreadsheet and bool(extract_ai_comment_actions(self._raw_content))
+                not streaming
+                and not is_spreadsheet
+                and bool(extract_ai_comment_actions(self._raw_content))
             )
             act_layout.addWidget(self.apply_comments_btn)
 
@@ -1762,7 +1866,9 @@ class _MessageCard(QFrame):
 
         if hasattr(self, "apply_comments_btn"):
             self.apply_comments_btn.setVisible(
-                not self._is_spreadsheet and bool(extract_ai_comment_actions(self._raw_content))
+                not streaming
+                and not self._is_spreadsheet
+                and bool(extract_ai_comment_actions(self._raw_content))
             )
         if hasattr(self, "actions_widget"):
             self.actions_widget.setVisible(not streaming and bool(self._raw_content.strip()))
@@ -1866,6 +1972,11 @@ class AIChatDock(QDockWidget):
         self._completed_workers: List[AIStreamWorker] = []
         self._stream_card: Optional[_MessageCard] = None
         self._last_busy_emitted: bool = False
+        self._pending_scroll_bottom: bool = False
+        self._scroll_settle_timer = QTimer(self)
+        self._scroll_settle_timer.setSingleShot(True)
+        self._scroll_settle_timer.setInterval(200)
+        self._scroll_settle_timer.timeout.connect(self._clear_pending_scroll_bottom)
 
         self._ctx_timer = QTimer(self)
         self._ctx_timer.setSingleShot(True)
@@ -2020,11 +2131,8 @@ class AIChatDock(QDockWidget):
         scope = QHBoxLayout()
         self.revisions_cb = QCheckBox("Tracked changes")
         self.revisions_cb.setToolTip("Include deleted text and change authors in selected documents.")
-        self.full_cb = QCheckBox("Full text")
-        self.full_cb.setToolTip("Bypass automatic section and cell selection. Large requests may exceed provider limits.")
-        scope.addWidget(self.revisions_cb)
-        scope.addWidget(self.full_cb)
         self.last_request = QLabel()
+        scope.addWidget(self.revisions_cb)
         scope.addWidget(self.last_request)
         scope.addStretch()
         root.addLayout(scope)
@@ -2061,6 +2169,10 @@ class AIChatDock(QDockWidget):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_area.setFrameShape(QFrame.Shape.StyledPanel)
+        sb = self.scroll_area.verticalScrollBar()
+        if sb is not None:
+            sb.rangeChanged.connect(self._on_feed_range_changed)
+            sb.actionTriggered.connect(lambda _action: self._clear_pending_scroll_bottom())
         self.feed_widget = QWidget(self.scroll_area)
         self.feed_widget.setMinimumWidth(0)
         self.feed_layout = QVBoxLayout(self.feed_widget)
@@ -2664,8 +2776,6 @@ class AIChatDock(QDockWidget):
         if doc_key != self._current_doc_key:
             self._current_doc_key = doc_key
             self.last_request.clear()
-            self.full_cb.setChecked(False)
-            self.revisions_cb.setChecked(False)
             if doc_key:
                 self._active_branch_id = self.history_manager.get_active_branch_id(doc_key)
                 self._messages = list(
@@ -2971,7 +3081,7 @@ class AIChatDock(QDockWidget):
     def _refresh_context_meter(self) -> None:
         est = self.estimate_context_tokens()
         tok = est["total"]
-        text = f"Full estimate ~{tok:,} tokens"
+        text = f"~{tok:,} tokens"
         if tok >= 100000:
             color = "#f87171" if self._is_dark else "#dc2626"
         elif tok >= 32000:
@@ -3057,9 +3167,6 @@ class AIChatDock(QDockWidget):
             except Exception as exc:
                 QMessageBox.warning(self, "Attach File", f"Could not read '{name}': {exc}")
                 return False
-
-        if len(content) > 50000:
-            content = content[:50000] + "\n... [truncated]"
 
         self._attachments.append({
             "id": uuid.uuid4().hex[:10],
@@ -3213,6 +3320,8 @@ class AIChatDock(QDockWidget):
             self.feed_layout.insertWidget(self.feed_layout.count() - 1, card)
 
         self._sync_feed_width()
+        self._pending_scroll_bottom = True
+        self._scroll_settle_timer.start()
         QTimer.singleShot(0, self, self._scroll_to_bottom)
 
     def _create_card(
@@ -3259,6 +3368,18 @@ class AIChatDock(QDockWidget):
         if vp_w > 0:
             self.feed_widget.setMaximumWidth(max(120, vp_w - 4))
 
+    def _clear_pending_scroll_bottom(self) -> None:
+        self._pending_scroll_bottom = False
+        self._scroll_settle_timer.stop()
+
+    def _on_feed_range_changed(self, _min_val: int, max_val: int) -> None:
+        if not self._pending_scroll_bottom:
+            return
+        bar = self.scroll_area.verticalScrollBar()
+        if bar is not None:
+            bar.setValue(max_val)
+        self._scroll_settle_timer.start()
+
     def _scroll_to_bottom(self) -> None:
         self._sync_feed_width()
         for i in range(self.feed_layout.count()):
@@ -3267,6 +3388,7 @@ class AIChatDock(QDockWidget):
             if isinstance(w, _MessageCard):
                 w.body_label.sync_height()
         self.feed_layout.activate()
+        self.feed_widget.adjustSize()
         bar = self.scroll_area.verticalScrollBar()
         if bar is not None:
             bar.setValue(bar.maximum())
@@ -3563,7 +3685,7 @@ class AIChatDock(QDockWidget):
         owner = (self._current_doc_key, self._active_branch_id)
         refs = self.get_included_other_tab_keys()
         sources = ([owner[0]] if self.include_doc_cb.isChecked() and owner[0] else []) + refs
-        limit = 0 if self.full_cb.isChecked() else 48000 // max(1, len(sources))
+        limit = 0
         ref_names, coverage = [], []
         try:
             for key in sources:

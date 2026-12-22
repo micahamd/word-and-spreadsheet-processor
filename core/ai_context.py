@@ -52,12 +52,18 @@ def document_context(payload, query="", include_comments=True, revisions=False, 
             heading_score = sum(p for _, p in stack)
             outline.append((heading_score, i, f"{section} {body}"))
             continue
-        for start in range(0, len(body), 2400):
-            part = body[start:start+2400]
-            score = heading_score + len(terms(part) & words)
-            if "<!-- c:" in part or "[insertion " in part or "[deletion " in part:
+        if not limit:
+            score = heading_score + len(terms(body) & words)
+            if "<!-- c:" in body or "[insertion " in body or "[deletion " in body:
                 score += 2
-            chunks.append((score, i, start, f"[{section} B{i}+{start}] {part}"))
+            chunks.append((score, i, 0, f"[{section} B{i}+0] {body}"))
+        else:
+            for start in range(0, len(body), 2400):
+                part = body[start:start+2400]
+                score = heading_score + len(terms(part) & words)
+                if "<!-- c:" in part or "[insertion " in part or "[deletion " in part:
+                    score += 2
+                chunks.append((score, i, start, f"[{section} B{i}+{start}] {part}"))
 
     def select(items, budget):
         if not limit:
@@ -72,7 +78,7 @@ def document_context(payload, query="", include_comments=True, revisions=False, 
 
     headings = select(outline, limit // 4)
     index = "\n".join(h[-1] for h in headings)
-    available = limit - len(index) - 180
+    available = max(0, limit - len(index) - 180) if limit else 0
     threads = [c for c in payload.get("comments", []) if c.get("id")] if include_comments else []
     picked = select(chunks, available * (2 if threads else 3) // 3)
     body = "\n\n".join(c[-1] for c in picked)

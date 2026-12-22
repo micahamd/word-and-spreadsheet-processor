@@ -4480,7 +4480,7 @@ class QtSpreadsheetTab(QWidget):
         self._cached_ai_ctx_chars = total
         return total
 
-    def get_ai_context(self, query="", limit=48000, reference=False) -> str:
+    def get_ai_context(self, query="", limit=0, reference=False) -> str:
         """Serialize active spreadsheet cells, formulas, and selection for AI context."""
         self._invalidate_all_cross_sheet_formulas()
         name = os.path.basename(self.file_path) if self.file_path else "Untitled Sheet"
