@@ -91,6 +91,8 @@ from qt_app.theme import (
     toggle_theme_mode,
 )
 from qt_app.tts_dialog import DictationPropertiesQtDialog
+from qt_app.stt_bar import SpeakToTextBar
+from qt_app.stt_dialog import SpeakToTextPropertiesDialog
 
 try:
     import export_manager
@@ -533,6 +535,11 @@ class NoteProcessorWindow(QMainWindow):
 
     _ttsStatusSignal = Signal(str)
     _ttsStateSignal = Signal(bool)
+    _sttStateSignal = Signal(str)
+    _sttStatusSignal = Signal(str)
+    _sttLevelSignal = Signal(float, float)
+    _sttPartialSignal = Signal(str, list)
+    _sttCommitSignal = Signal(str)
 
     def __init__(
         self,
@@ -593,6 +600,16 @@ class NoteProcessorWindow(QMainWindow):
             except Exception:
                 pass
 
+        # Lazy offline Speak-to-Text manager (Earlybird-29M)
+        self._stt_manager: Any = None
+        self._stt_target_kind: Optional[str] = None
+        self._stt_target_word_tab: Optional[WordDocumentTab] = None
+        self._sttStateSignal.connect(self._on_stt_state_ui)
+        self._sttStatusSignal.connect(self._on_stt_status_ui)
+        self._sttLevelSignal.connect(self._on_stt_level_ui)
+        self._sttPartialSignal.connect(self._on_stt_partial_ui)
+        self._sttCommitSignal.connect(self._on_stt_commit_ui)
+
         self._build_central_ui()
         self._build_docks()
         self._build_menu_bar()
@@ -628,6 +645,13 @@ class NoteProcessorWindow(QMainWindow):
         self.tab_widget.setMovable(True)
         self.tab_widget.setDocumentMode(True)
         layout.addWidget(self.tab_widget, 1)
+
+        self.stt_bar = SpeakToTextBar(central)
+        self.stt_bar.pauseToggled.connect(self._stt_pause_resume)
+        self.stt_bar.discardRequested.connect(self._stt_discard)
+        self.stt_bar.stopRequested.connect(self._stt_stop)
+        self.stt_bar.settingsRequested.connect(self._open_stt_properties)
+        layout.addWidget(self.stt_bar)
 
     def _build_docks(self) -> None:
         self.navigator_dock = NavigatorDock(self)
@@ -958,6 +982,20 @@ class NoteProcessorWindow(QMainWindow):
         ai_menu.addAction("Read Last &AI Reply", lambda: self._handle_action("tts_read_ai", None))
         ai_menu.addAction("&Stop Dictation", lambda: self._handle_action("tts_stop", None))
         ai_menu.addAction("Dictation &Properties...", lambda: self._handle_action("tts_properties", None))
+        ai_menu.addSeparator()
+        act_stt_toggle = ai_menu.addAction(
+            "Start / Stop &Speak-to-Text",
+            lambda: self._handle_action("stt_toggle", None),
+        )
+        act_stt_toggle.setShortcut(QKeySequence("Ctrl+Alt+S"))
+        ai_menu.addAction(
+            "Pause / Resume Speak-to-Text",
+            lambda: self._handle_action("stt_pause_resume", None),
+        )
+        ai_menu.addAction(
+            "Speak-to-Text P&roperties...",
+            lambda: self._handle_action("stt_properties", None),
+        )
 
         # ---- Help Menu ----
         help_menu = mb.addMenu("&Help")
@@ -1093,6 +1131,8 @@ class NoteProcessorWindow(QMainWindow):
         self.ai_dock.visibilityChanged.connect(
             lambda vis: self._sync_dock_ui_state(ai=bool(vis))
         )
+        if hasattr(self.ai_dock, "speakToTextToggled"):
+            self.ai_dock.speakToTextToggled.connect(lambda: self._stt_toggle(prefer_target="ai_chat"))
 
         # Navigator signals
         self.navigator_dock.headingClicked.connect(self._on_navigator_heading_clicked)
@@ -2420,6 +2460,8 @@ class NoteProcessorWindow(QMainWindow):
         if self.recovery:
             self.recovery.forget(widget)
         if isinstance(widget, WordDocumentTab):
+            if widget is self._stt_target_word_tab and self._stt_manager is not None and self._stt_manager.is_active:
+                self._stt_stop()
             self._tab_outlines.pop(id(widget), None)
             self._tab_stats.pop(id(widget), None)
             if id(widget) in self._exporting_tabs:
@@ -2804,6 +2846,15 @@ class NoteProcessorWindow(QMainWindow):
         if action == "tts_properties":
             dlg = DictationPropertiesQtDialog(self, manager=self.tts_manager)
             dlg.exec()
+            return
+        if action == "stt_toggle":
+            self._stt_toggle()
+            return
+        if action == "stt_pause_resume":
+            self._stt_pause_resume()
+            return
+        if action == "stt_properties":
+            self._open_stt_properties()
             return
 
         if action == "open_command_palette":
@@ -3367,6 +3418,10 @@ class NoteProcessorWindow(QMainWindow):
                 CommandEntry("dictation.read_doc", "Read Document Aloud", "Dictation", "", lambda: self._handle_action("tts_read_doc", None), "tts speak voice"),
                 CommandEntry("dictation.read_sel", "Read Selection Aloud", "Dictation", "", lambda: self._handle_action("tts_read_selection", None), "tts speak voice"),
                 CommandEntry("dictation.stop", "Stop Dictation", "Dictation", "", lambda: self._handle_action("tts_stop", None), "tts mute cancel"),
+                # Speak-to-Text
+                CommandEntry("stt.toggle", "Start / Stop Speak-to-Text", "Speak-to-Text", "Ctrl+Alt+S", lambda: self._handle_action("stt_toggle", None), "mic speech voice transcribe earlybird"),
+                CommandEntry("stt.pause", "Pause / Resume Speak-to-Text", "Speak-to-Text", "", lambda: self._handle_action("stt_pause_resume", None), "mic pause resume speech"),
+                CommandEntry("stt.properties", "Speak-to-Text Properties...", "Speak-to-Text", "", lambda: self._handle_action("stt_properties", None), "mic settings earlybird"),
                 # AI
                 CommandEntry("ai.send_selection", "Send Selection to AI", "AI", "", _send_selection_to_ai, "quote chat prompt"),
                 CommandEntry("ai.suggest_rewrite", "Suggest Rewrite (Track Changes)", "AI", "", lambda: self._handle_action("ai_suggest_rewrite", None), "ai edit redline"),
@@ -4831,6 +4886,7 @@ class NoteProcessorWindow(QMainWindow):
                 else:
                     return
 
+        self._pause_stt_for_tts()
         self.set_process_activity("dictation", True, "Preparing dictation...")
         self.ribbon.setDictationState(True, "Preparing dictation...")
         QApplication.processEvents()
@@ -4860,6 +4916,7 @@ class NoteProcessorWindow(QMainWindow):
             else:
                 return
 
+        self._pause_stt_for_tts()
         self.set_process_activity("dictation", True, "Preparing document dictation...")
         self.ribbon.setDictationState(True, "Preparing document dictation...")
         QApplication.processEvents()
@@ -4875,6 +4932,7 @@ class NoteProcessorWindow(QMainWindow):
         if not reply:
             QMessageBox.information(self, "Read AI Reply", "No assistant reply is available yet.")
             return
+        self._pause_stt_for_tts()
         self.set_process_activity("dictation", True, "Preparing AI reply dictation...")
         self.ribbon.setDictationState(True, "Preparing AI reply dictation...")
         QApplication.processEvents()
@@ -4893,12 +4951,177 @@ class NoteProcessorWindow(QMainWindow):
             and bool(getattr(self.tts_manager.settings, "auto_read_ai_replies", False))
             and (REVERB_TTS_AVAILABLE or self.tts_manager.settings.voice_id.startswith("windows:"))
         ):
+            self._pause_stt_for_tts()
             self.set_process_activity("dictation", True, "Reading AI reply...")
             self.ribbon.setDictationState(True, "Reading AI reply...")
             started = self.tts_manager.speak(text, clean_markdown=True, tag="ai_reply")
             if not started:
                 self.set_process_activity("dictation", False)
                 self.ribbon.setDictationState(False)
+
+    # ------------------------------------------------------------------ Speak-to-Text (Earlybird-29M)
+
+    def _ensure_stt_manager(self) -> Any:
+        if self._stt_manager is None:
+            from core.stt_engine import get_stt_manager
+
+            mgr = get_stt_manager()
+            mgr.add_state_listener(self._on_stt_state_threadsafe)
+            mgr.add_status_listener(self._on_stt_status_threadsafe)
+            mgr.add_level_listener(self._on_stt_level_threadsafe)
+            mgr.add_partial_listener(self._on_stt_partial_threadsafe)
+            mgr.add_commit_listener(self._on_stt_commit_threadsafe)
+            self._stt_manager = mgr
+        return self._stt_manager
+
+    def _on_stt_state_threadsafe(self, state: str) -> None:
+        self._sttStateSignal.emit(str(state or "idle"))
+
+    def _on_stt_status_threadsafe(self, msg: str) -> None:
+        self._sttStatusSignal.emit(str(msg or ""))
+
+    def _on_stt_level_threadsafe(self, rms: float, peak: float) -> None:
+        self._sttLevelSignal.emit(float(rms), float(peak))
+
+    def _on_stt_partial_threadsafe(self, text: str, guess_words: list) -> None:
+        self._sttPartialSignal.emit(str(text or ""), list(guess_words or []))
+
+    def _on_stt_commit_threadsafe(self, final_text: str) -> None:
+        self._sttCommitSignal.emit(str(final_text or ""))
+
+    def _pause_stt_for_tts(self) -> None:
+        if self._stt_manager is not None and self._stt_manager.state == "listening":
+            self._stt_manager.pause()
+
+    def _stt_target_is_valid(self) -> bool:
+        if self._stt_target_kind == "ai_chat":
+            return True
+        if self._stt_target_kind == "word":
+            tab = self._stt_target_word_tab
+            return tab is not None and not getattr(tab, "_is_closed", False) and self.tab_widget.indexOf(tab) >= 0
+        return False
+
+    def _on_stt_state_ui(self, state: str) -> None:
+        st = str(state or "idle").strip().lower()
+        active = st in ("loading", "listening", "paused", "finalizing")
+        stage = self._active_processes.get("stt", "")
+        self.stt_bar.set_state(st, stage)
+        if hasattr(self.ribbon, "setSpeakToTextState"):
+            self.ribbon.setSpeakToTextState(st, stage)
+        if hasattr(self.ai_dock, "set_stt_state"):
+            self.ai_dock.set_stt_state(active, is_target=(self._stt_target_kind == "ai_chat"), stage_text=stage)
+        if st in ("loading", "finalizing"):
+            self.set_process_activity("stt", True, stage or ("Loading Earlybird..." if st == "loading" else "Finalizing utterance..."))
+        elif st == "idle":
+            self.set_process_activity("stt", False)
+            self._stt_target_kind = None
+            self._stt_target_word_tab = None
+        elif st == "error":
+            self.set_process_activity("stt", False, stage or "Speak-to-Text error")
+            self._stt_target_kind = None
+            self._stt_target_word_tab = None
+        else:
+            self.set_process_activity("stt", False)
+
+    def _on_stt_status_ui(self, msg: str) -> None:
+        text = str(msg or "").strip()
+        if not text:
+            return
+        if text.lower().startswith("speak-to-text error:"):
+            self.set_process_activity("stt", False, text)
+            QMessageBox.warning(self, "Speak-to-Text Error", text)
+            return
+        mgr = self._stt_manager
+        if mgr is not None and mgr.state in ("loading", "finalizing"):
+            self.set_process_activity("stt", True, text)
+            self.stt_bar.set_state(mgr.state, text)
+        elif text.lower().startswith("discarded"):
+            self.statusBar().showMessage(text, 2500)
+
+    def _on_stt_level_ui(self, rms: float, peak: float) -> None:
+        self.stt_bar.set_level(rms, peak)
+
+    def _on_stt_partial_ui(self, text: str, guess_words: list) -> None:
+        self.stt_bar.set_partial(text, guess_words)
+
+    def _on_stt_commit_ui(self, final_text: str) -> None:
+        clean = str(final_text or "").strip()
+        if not clean:
+            return
+        auto_space = bool(getattr(self._stt_manager.settings, "auto_space", True)) if self._stt_manager is not None else True
+        if self._stt_target_kind == "ai_chat":
+            self.ai_dock.insert_dictated_text(clean, auto_space=auto_space)
+            return
+        if self._stt_target_kind == "word":
+            tab = self._stt_target_word_tab
+            if tab is not None and not getattr(tab, "_is_closed", False) and self.tab_widget.indexOf(tab) >= 0:
+                tab.insert_dictated_text(clean, auto_space=auto_space)
+            else:
+                self._stt_stop()
+
+    def _stt_toggle(self, prefer_target: Optional[str] = None, stream_factory: Any = None) -> None:
+        mgr = self._ensure_stt_manager()
+        if mgr.is_active:
+            self._stt_stop()
+            return
+
+        # Select safe target: Word document or AI Chat prompt (never spreadsheet cells).
+        ai_focused = hasattr(self.ai_dock, "input_edit") and self.ai_dock.input_edit.hasFocus()
+        if prefer_target == "ai_chat" or ai_focused:
+            self._stt_target_kind = "ai_chat"
+            self._stt_target_word_tab = None
+            self.ai_dock.show()
+            self.ai_dock.raise_()
+            self.ai_dock.input_edit.setFocus()
+            self.stt_bar.set_target("AI Chat")
+        elif self._current_word_tab() is not None:
+            self._stt_target_kind = "word"
+            self._stt_target_word_tab = self._current_word_tab()
+            self.stt_bar.set_target("Document")
+        elif self.ai_dock.isVisible():
+            self._stt_target_kind = "ai_chat"
+            self._stt_target_word_tab = None
+            self.stt_bar.set_target("AI Chat")
+        else:
+            QMessageBox.information(
+                self,
+                "Speak-to-Text",
+                "Speak-to-Text inserts into Word documents and the AI Chat prompt.\n"
+                "Open the AI Chat sidebar or switch to a Word document to start.",
+            )
+            if hasattr(self.ribbon, "setSpeakToTextState"):
+                self.ribbon.setSpeakToTextState("idle")
+            if hasattr(self.ai_dock, "set_stt_state"):
+                self.ai_dock.set_stt_state(False, is_target=False)
+            return
+
+        # Avoid microphone loopback if Read Aloud is active.
+        if self.tts_manager is not None:
+            try:
+                if getattr(self.tts_manager, "is_speaking", False):
+                    self.tts_manager.stop()
+            except Exception:
+                pass
+
+        mgr.start(stream_factory=stream_factory)
+
+    def _stt_pause_resume(self) -> None:
+        if self._stt_manager is None or not self._stt_manager.is_active:
+            return
+        self._stt_manager.toggle_pause()
+
+    def _stt_discard(self) -> None:
+        if self._stt_manager is not None and self._stt_manager.is_active:
+            self._stt_manager.discard_current_utterance()
+
+    def _stt_stop(self) -> None:
+        if self._stt_manager is not None:
+            self._stt_manager.stop(timeout_s=3.0)
+
+    def _open_stt_properties(self) -> None:
+        mgr = self._ensure_stt_manager()
+        dlg = SpeakToTextPropertiesDialog(self, manager=mgr)
+        dlg.exec()
 
     # ------------------------------------------------------------------ Theme & Zoom
 
@@ -4966,6 +5189,8 @@ class NoteProcessorWindow(QMainWindow):
             self.ai_dock.apply_theme(dark, accent=accent)
         if hasattr(self.comments_dock, "apply_theme"):
             self.comments_dock.apply_theme(dark, accent=accent)
+        if hasattr(self, "stt_bar"):
+            self.stt_bar.apply_theme(dark, accent=accent)
 
         # Update status bar badges with contrasting border & foreground against status_bg
         fallback_pal = THEME_PALETTES["Midnight Slate"] if dark else THEME_PALETTES["Royal Purple"]
@@ -5321,6 +5546,17 @@ class NoteProcessorWindow(QMainWindow):
                 self.tts_manager.remove_status_listener(self._on_tts_status_threadsafe)
                 self.tts_manager.remove_state_listener(self._on_tts_state_threadsafe)
                 self.tts_manager.stop()
+            except Exception:
+                pass
+
+        if self._stt_manager is not None:
+            try:
+                self._stt_manager.remove_state_listener(self._on_stt_state_threadsafe)
+                self._stt_manager.remove_status_listener(self._on_stt_status_threadsafe)
+                self._stt_manager.remove_level_listener(self._on_stt_level_threadsafe)
+                self._stt_manager.remove_partial_listener(self._on_stt_partial_threadsafe)
+                self._stt_manager.remove_commit_listener(self._on_stt_commit_threadsafe)
+                self._stt_manager.stop(timeout_s=3.0)
             except Exception:
                 pass
 

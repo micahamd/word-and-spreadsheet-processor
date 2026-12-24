@@ -1929,6 +1929,7 @@ class AIChatDock(QDockWidget):
     contextHint = Signal(str)
     busyStateChanged = Signal(bool, str)
     assistantReplyCompleted = Signal(str)
+    speakToTextToggled = Signal()
 
     def __init__(
         self,
@@ -2236,6 +2237,13 @@ class AIChatDock(QDockWidget):
         self.attach_btn.clicked.connect(self._attach_files_dialog)
         ctrl_row.addWidget(self.attach_btn)
 
+        self.stt_btn = QPushButton("Speak", container)
+        self.stt_btn.setCheckable(True)
+        self.stt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stt_btn.setToolTip("Speak-to-Text into AI Chat prompt (Ctrl+Alt+S)")
+        self.stt_btn.clicked.connect(lambda: self.speakToTextToggled.emit())
+        ctrl_row.addWidget(self.stt_btn)
+
         self.enter_sends_cb = QCheckBox("Enter sends", container)
         self.enter_sends_cb.setToolTip("When checked, Enter sends (Shift+Enter for newline). Ctrl+Enter always sends.")
         self.enter_sends_cb.toggled.connect(self._on_enter_toggle)
@@ -2524,10 +2532,67 @@ class AIChatDock(QDockWidget):
         )
         self._apply_sheet_ref_bar_theme()
         self._apply_other_tabs_theme()
+        self._apply_stt_btn_style(
+            active=bool(getattr(self, "_stt_active", False)),
+            is_target=bool(getattr(self, "_stt_is_target", False)),
+        )
         self._refresh_context_meter()
         self._rebuild_extra_tab_pills()
         self._rebuild_attachment_pills()
         self._render_messages()
+
+    def set_stt_state(self, active: bool, is_target: bool = False, stage_text: str = "") -> None:
+        """Update Speak-to-Text mic button appearance in the AI chat composer."""
+        self._stt_active = bool(active)
+        self._stt_is_target = bool(active and is_target)
+        self.stt_btn.blockSignals(True)
+        self.stt_btn.setChecked(self._stt_is_target)
+        self.stt_btn.blockSignals(False)
+        if self._stt_is_target:
+            self.stt_btn.setText("Stop Mic")
+            self.stt_btn.setToolTip(stage_text or "Listening — click to stop Speak-to-Text (Ctrl+Alt+S)")
+        else:
+            self.stt_btn.setText("Speak")
+            self.stt_btn.setToolTip("Speak-to-Text into AI Chat prompt (Ctrl+Alt+S)")
+        self._apply_stt_btn_style(self._stt_active, self._stt_is_target)
+
+    def _apply_stt_btn_style(self, active: bool, is_target: bool) -> None:
+        if not hasattr(self, "stt_btn"):
+            return
+        from qt_app.ribbon_icons import get_ribbon_icon
+
+        if active and is_target:
+            danger = "#f87171" if self._is_dark else "#dc2626"
+            bg = "#450a0a" if self._is_dark else "#fef2f2"
+            self.stt_btn.setIcon(get_ribbon_icon("mic", 14, fg=danger, accent=self._accent, is_dark=self._is_dark))
+            self.stt_btn.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {danger}; border: 1px solid {danger}; "
+                f"border-radius: 4px; padding: 2px 8px; font-weight: 600; }}"
+            )
+        else:
+            fg = "#e2e8f0" if self._is_dark else "#1e293b"
+            self.stt_btn.setIcon(get_ribbon_icon("mic", 14, fg=fg, accent=self._accent, is_dark=self._is_dark))
+            self.stt_btn.setStyleSheet("")
+
+    def insert_dictated_text(self, text: str, auto_space: bool = True) -> None:
+        """Insert finalized verbatim Speak-to-Text output at the chat input cursor."""
+        raw = str(text or "").strip()
+        if not raw:
+            return
+        cursor = self.input_edit.textCursor()
+        pos = cursor.position()
+        to_insert = raw
+        if auto_space and pos > 0:
+            doc_text = self.input_edit.toPlainText()
+            if pos <= len(doc_text):
+                prev_char = doc_text[pos - 1]
+                if not prev_char.isspace() and raw[0] not in ".,!?;:)]}":
+                    to_insert = " " + raw
+        cursor.beginEditBlock()
+        cursor.insertText(to_insert)
+        cursor.endEditBlock()
+        self.input_edit.setTextCursor(cursor)
+        self.input_edit.ensureCursorVisible()
 
     def _apply_other_tabs_theme(self) -> None:
         """Apply light/dark contrast styling to the Other Tabs dropdown button and menu."""

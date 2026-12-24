@@ -606,6 +606,33 @@ class WordRibbon(QWidget):
         lay.addWidget(btn_qa_stop)
         self._qa_stop_btn = btn_qa_stop
 
+        btn_qa_stt = self._make_compact_btn(
+            "Speak",
+            "mic",
+            "Speak-to-Text (Ctrl+Alt+S) — click to start/stop, arrow for options",
+            checkable=True,
+            popup_mode=QToolButton.ToolButtonPopupMode.MenuButtonPopup,
+        )
+        btn_qa_stt.clicked.connect(lambda: self.actionTriggered.emit("stt_toggle", None))
+        qa_stt_menu = QMenu(btn_qa_stt)
+        qa_stt_menu.setToolTipsVisible(True)
+        qa_stt_menu.addAction(
+            "Start / Stop Speak-to-Text (Ctrl+Alt+S)",
+            lambda: self.actionTriggered.emit("stt_toggle", None),
+        )
+        qa_stt_menu.addAction(
+            "Pause / Resume Speak-to-Text",
+            lambda: self.actionTriggered.emit("stt_pause_resume", None),
+        )
+        qa_stt_menu.addSeparator()
+        qa_stt_menu.addAction(
+            "Speak-to-Text Properties...",
+            lambda: self.actionTriggered.emit("stt_properties", None),
+        )
+        btn_qa_stt.setMenu(qa_stt_menu)
+        lay.addWidget(btn_qa_stt)
+        self._qa_stt_btn = btn_qa_stt
+
         self._qa_theme_btn = self._make_compact_btn(
             "Theme: Light",
             "theme_mode",
@@ -1614,7 +1641,7 @@ class WordRibbon(QWidget):
         lay.addWidget(grp_ai)
 
         # Group 5: Voice Dictation
-        grp_tts = _RibbonGroup("Voice Dictation", page, show_divider=False, horizontal=True)
+        grp_tts = _RibbonGroup("Voice Dictation", page, show_divider=True, horizontal=True)
         btn_read_sel = self._make_large_btn(
             "Read\nSelection",
             "read_aloud",
@@ -1653,6 +1680,36 @@ class WordRibbon(QWidget):
 
         grp_tts.body_layout.addLayout(self._make_two_row_stack(tts_top, tts_bot))
         lay.addWidget(grp_tts)
+
+        # Group 6: Speak-to-Text (offline Earlybird-29M)
+        grp_stt = _RibbonGroup("Speak-to-Text", page, show_divider=False, horizontal=True)
+        btn_stt = self._make_large_btn(
+            "Speak-\nto-Text",
+            "mic",
+            "Start or stop offline Speak-to-Text (Ctrl+Alt+S)",
+            checkable=True,
+        )
+        btn_stt.clicked.connect(lambda: self.actionTriggered.emit("stt_toggle", None))
+        grp_stt.body_layout.addWidget(btn_stt)
+        self._stt_toggle_btn = btn_stt
+
+        btn_stt_pause = self._make_compact_btn(
+            "Pause / Resume",
+            "mic_off",
+            "Pause or resume microphone capture",
+        )
+        btn_stt_pause.clicked.connect(lambda: self.actionTriggered.emit("stt_pause_resume", None))
+        self._stt_pause_btn = btn_stt_pause
+
+        btn_stt_props = self._make_compact_btn(
+            "Properties...",
+            "settings",
+            "Configure microphone, Earlybird model, and pause timing",
+        )
+        btn_stt_props.clicked.connect(lambda: self.actionTriggered.emit("stt_properties", None))
+
+        grp_stt.body_layout.addLayout(self._make_two_row_stack(btn_stt_pause, btn_stt_props))
+        lay.addWidget(grp_stt)
 
         lay.addStretch(1)
         self.tabs.addTab(page, "Review && AI")
@@ -2774,3 +2831,51 @@ class WordRibbon(QWidget):
             self._sheet_tts_read_sel_btn.setToolTip("Read selected cells aloud")
             for stop_btn in stop_buttons:
                 stop_btn.setStyleSheet("")
+
+    def setSpeakToTextState(self, state: str, stage_text: str = "") -> None:
+        """Update Speak-to-Text ribbon indicators without emitting signals."""
+        st = str(state or "idle").strip().lower()
+        active = st in ("loading", "listening", "paused", "finalizing")
+        for btn in (getattr(self, "_qa_stt_btn", None), getattr(self, "_stt_toggle_btn", None)):
+            if btn is None:
+                continue
+            btn.blockSignals(True)
+            btn.setChecked(active)
+            btn.blockSignals(False)
+
+        qa = getattr(self, "_qa_stt_btn", None)
+        pause_btn = getattr(self, "_stt_pause_btn", None)
+        if st == "listening":
+            col = "#f87171" if self._is_dark else "#dc2626"
+            if qa is not None:
+                qa.setText("Listening...")
+                qa.setToolTip(stage_text or "Listening — click to stop Speak-to-Text (Ctrl+Alt+S)")
+                qa.setStyleSheet(f"QToolButton {{ color: {col}; font-weight: 700; border-color: {col}; }}")
+            if pause_btn is not None:
+                pause_btn.setText("Pause")
+                pause_btn.setEnabled(True)
+        elif st == "paused":
+            col = "#fbbf24" if self._is_dark else "#b45309"
+            if qa is not None:
+                qa.setText("Paused")
+                qa.setToolTip("Speak-to-Text paused — click to stop (Ctrl+Alt+S)")
+                qa.setStyleSheet(f"QToolButton {{ color: {col}; font-weight: 700; border-color: {col}; }}")
+            if pause_btn is not None:
+                pause_btn.setText("Resume")
+                pause_btn.setEnabled(True)
+        elif st in ("loading", "finalizing"):
+            col = "#60a5fa" if self._is_dark else "#2563eb"
+            if qa is not None:
+                qa.setText("Loading..." if st == "loading" else "Finishing...")
+                qa.setToolTip(stage_text or "Preparing Speak-to-Text...")
+                qa.setStyleSheet(f"QToolButton {{ color: {col}; font-weight: 700; border-color: {col}; }}")
+            if pause_btn is not None:
+                pause_btn.setEnabled(False)
+        else:
+            if qa is not None:
+                qa.setText("Speak")
+                qa.setToolTip("Speak-to-Text (Ctrl+Alt+S) — click to start/stop, arrow for options")
+                qa.setStyleSheet("")
+            if pause_btn is not None:
+                pause_btn.setText("Pause / Resume")
+                pause_btn.setEnabled(True)

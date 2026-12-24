@@ -1331,6 +1331,12 @@ class WordDocumentTab(QWidget):
             f"{json.dumps(str(text or ''))});"
         )
 
+    def insert_dictated_text(self, text: str, auto_space: bool = True) -> None:
+        self._run_js(
+            "window.editorAPI && window.editorAPI.insertDictatedText("
+            f"{json.dumps(str(text or ''))}, {json.dumps(bool(auto_space))});"
+        )
+
     def get_selected_text_sync(self, strict: bool = False) -> str:
         if strict and not self.is_ready:
             raise RuntimeError("Wait for the editor to finish loading.")

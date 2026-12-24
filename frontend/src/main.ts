@@ -12,7 +12,7 @@ import TaskList from '@tiptap/extension-task-list';
 import TextAlign from '@tiptap/extension-text-align';
 import TextStyle from '@tiptap/extension-text-style';
 import Underline from '@tiptap/extension-underline';
-import { undoDepth, redoDepth } from '@tiptap/pm/history';
+import { closeHistory, undoDepth, redoDepth } from '@tiptap/pm/history';
 import { NodeSelection, TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 
@@ -3105,6 +3105,53 @@ const editorAPI = {
         }
       }
     }
+    editor.view.dispatch(tr);
+    return true;
+  },
+
+  insertDictatedText(text: string, autoSpace = true): boolean {
+    const raw = String(text ?? '').trim();
+    if (!raw) return false;
+    editor.commands.focus();
+    const { from, to } = editor.state.selection;
+    const tr = editor.state.tr;
+    const $from = tr.doc.resolve(from);
+    let toInsert = raw;
+    if (autoSpace && $from.parentOffset > 0) {
+      const prevChar = $from.parent.textBetween(Math.max(0, $from.parentOffset - 1), $from.parentOffset);
+      if (prevChar && !/\s/.test(prevChar) && !/^[.,!?;:)\]}]/.test(raw)) {
+        toInsert = ` ${raw}`;
+      }
+    }
+    const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
+    if (tcEnabled) {
+      applyTrackedTextReplacement(editor, tr, from, to, toInsert);
+    } else {
+      const normalized = toInsert.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const parent = $from.parent;
+      if (parent.type.name === 'codeBlock') {
+        tr.insertText(normalized, from, to);
+      } else {
+        const lines = normalized.split('\n');
+        const schema = editor.state.schema;
+        const marks = (editor.state.storedMarks ?? $from.marks()).filter((m) =>
+          parent.type.allowsMarkType(m.type)
+        );
+        const nodes = [] as Array<ReturnType<typeof schema.text>>;
+        const hardBreakType = schema.nodes.hardBreak;
+        lines.forEach((ln, idx) => {
+          if (ln) nodes.push(schema.text(ln, marks));
+          if (idx < lines.length - 1 && hardBreakType) nodes.push(hardBreakType.create());
+        });
+        if (nodes.length > 0) {
+          tr.replaceWith(from, to, nodes);
+        } else if (from < to) {
+          tr.delete(from, to);
+        }
+      }
+    }
+    closeHistory(tr);
+    tr.scrollIntoView();
     editor.view.dispatch(tr);
     return true;
   },

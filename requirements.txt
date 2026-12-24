@@ -37,6 +37,12 @@ reverb-tts>=1.0.0
 soundfile>=0.12.0
 sounddevice>=0.4.0
 
+# Optional: For offline Speak-to-Text (Earlybird-29M streaming ASR + Silero ONNX VAD)
+transformers>=5.0.0
+safetensors>=0.4.0
+huggingface-hub>=0.25.0
+silero-vad>=6.0
+
 # Note: If you only need specific file format support, you can install:
 # markitdown[pdf]       - PDF files
 # markitdown[docx]      - Word documents
