@@ -131,8 +131,8 @@ class SpeakToTextBar(QFrame):
             self.level_bar.setValue(0)
             self._partial_text = ""
             self._guess_words = []
-            self._refresh_preview()
             self.hide()
+        self._refresh_preview()
         self._apply_dot_color()
 
     def set_level(self, rms: float, _peak: float = 0.0) -> None:
@@ -148,11 +148,14 @@ class SpeakToTextBar(QFrame):
         muted = "#94a3b8" if self._is_dark else "#64748b"
         fg = "#f1f5f9" if self._is_dark else "#0f172a"
         if not self._partial_text and not self._guess_words:
-            placeholder = (
-                "Paused — click Resume to continue"
-                if self._state == "paused"
-                else "Speak now — text inserts cleanly when you pause"
-            )
+            if self._state == "loading":
+                placeholder = "Loading speech model — please wait..."
+            elif self._state == "finalizing":
+                placeholder = "Finalizing spoken text..."
+            elif self._state == "paused":
+                placeholder = "Paused — click Resume to continue"
+            else:
+                placeholder = "Speak now — text inserts cleanly when you pause"
             self.preview_label.setText(f"<span style='color:{muted};'>{html.escape(placeholder)}</span>")
             return
 
@@ -194,6 +197,9 @@ class SpeakToTextBar(QFrame):
             btn_bg = "#0f172a"
             btn_border = "#475569"
             btn_hover = "#334155"
+            btn_dis_bg = "#1e293b"
+            btn_dis_fg = "#64748b"
+            btn_dis_border = "#334155"
             stop_fg = "#fca5a5"
             stop_border = "#ef4444"
         else:
@@ -205,6 +211,9 @@ class SpeakToTextBar(QFrame):
             btn_bg = "#ffffff"
             btn_border = "#cbd5e1"
             btn_hover = "#e2e8f0"
+            btn_dis_bg = "#f1f5f9"
+            btn_dis_fg = "#94a3b8"
+            btn_dis_border = "#cbd5e1"
             stop_fg = "#b91c1c"
             stop_border = "#dc2626"
 
@@ -217,7 +226,8 @@ class SpeakToTextBar(QFrame):
             f"#SpeakToTextBar QPushButton {{ background: {btn_bg}; color: {fg}; "
             f"border: 1px solid {btn_border}; border-radius: 4px; padding: 2px 8px; font-size: 11px; }}"
             f"#SpeakToTextBar QPushButton:hover {{ background: {btn_hover}; }}"
-            f"#SpeakToTextBar QPushButton:disabled {{ opacity: 0.5; }}"
+            f"#SpeakToTextBar QPushButton:disabled {{ background: {btn_dis_bg}; color: {btn_dis_fg}; "
+            f"border-color: {btn_dis_border}; }}"
         )
         self.target_pill.setStyleSheet(
             f"background: {pill_bg}; color: {pill_fg}; border: 1px solid {border}; "

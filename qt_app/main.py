@@ -627,6 +627,8 @@ class NoteProcessorWindow(QMainWindow):
         if hasattr(self.ribbon, "syncSpellcheck"):
             self.ribbon.syncSpellcheck(bool(self.settings.get("spellcheck_enabled", True)))
         self._apply_theme_to_window(immediate=True)
+        if not self._headless:
+            QTimer.singleShot(2500, self._schedule_stt_prewarm)
 
     # ------------------------------------------------------------------ UI Setup
 
@@ -5114,9 +5116,17 @@ class NoteProcessorWindow(QMainWindow):
         if self._stt_manager is not None and self._stt_manager.is_active:
             self._stt_manager.discard_current_utterance()
 
+    def _schedule_stt_prewarm(self) -> None:
+        if getattr(self, "_is_closing", False) or getattr(self, "_headless", False):
+            return
+        try:
+            self._ensure_stt_manager().prewarm_async()
+        except Exception:
+            pass
+
     def _stt_stop(self) -> None:
         if self._stt_manager is not None:
-            self._stt_manager.stop(timeout_s=3.0)
+            self._stt_manager.stop(wait=False)
 
     def _open_stt_properties(self) -> None:
         mgr = self._ensure_stt_manager()

@@ -915,7 +915,7 @@ class ReverbTTSManager:
                 from reverb_tts.tts import REVISION, CODEC, CODEC_REVISION
                 import torch
                 if dev_arg == "cpu" or (dev_arg is None and not torch.cuda.is_available()):
-                    torch.set_num_threads(min(6, torch.get_num_threads()))
+                    torch.set_num_threads(min(6, max(1, os.cpu_count() or 4)))
 
                 # Resolve pinned snapshots directly. Online discovery can fail even with all files cached.
                 model = try_to_load_from_cache(REPO_ID, "model/tokenizer.json", revision=REVISION)

@@ -93,6 +93,9 @@ try:
         import anthropic, google.genai, openai, ollama, markitdown, sounddevice, soundfile
         import subprocess
         from reverb_tts import TTS, Voice
+        import core.stt_engine, silero_vad, onnxruntime
+        core.stt_engine._load_vendor_earlybird_class()
+        core.stt_engine._StreamingVAD()
         from weasyprint import HTML
         import pymupdf
         pdf = HTML(string="<p>Test PDF</p>").write_pdf()

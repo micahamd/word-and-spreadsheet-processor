@@ -42,6 +42,7 @@ transformers>=5.0.0
 safetensors>=0.4.0
 huggingface-hub>=0.25.0
 silero-vad>=6.0
+onnxruntime>=1.16.1
 
 # Note: If you only need specific file format support, you can install:
 # markitdown[pdf]       - PDF files

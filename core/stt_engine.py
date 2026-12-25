@@ -36,8 +36,14 @@ _MIN_EMIT_INTERVAL_S = 0.16
 _VENDOR_EARLYBIRD_PATH = Path(__file__).resolve().parent / "vendor" / "earlybird.py"
 
 _MODEL_LOCK = threading.Lock()
-_MODEL_CACHE: Dict[Tuple[str, int], Any] = {}
+_MODEL_CACHE: Dict[str, Any] = {}
+_RESOLVED_DIR_CACHE: Dict[str, Path] = {}
 _EARLYBIRD_CLS: Any = None
+_SILERO_VAD_LOCK = threading.Lock()
+_SILERO_VAD_MODEL: Any = None
+_SILERO_TORCH: Any = None
+_RESAMPLE_POLY_INIT = False
+_RESAMPLE_POLY: Any = None
 
 
 def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
@@ -70,6 +76,7 @@ class STTSettings:
     vad_threshold: float = 0.5
     threads: int = 1
     auto_space: bool = True
+    preload_on_startup: bool = True
 
     def normalized(self) -> "STTSettings":
         repo = str(self.model_repo or DEFAULT_EARLYBIRD_REPO).strip() or DEFAULT_EARLYBIRD_REPO
@@ -92,6 +99,7 @@ class STTSettings:
             vad_threshold=_clamp_float(self.vad_threshold, 0.5, 0.15, 0.90),
             threads=_clamp_int(self.threads, 1, 1, 8),
             auto_space=bool(self.auto_space),
+            preload_on_startup=bool(self.preload_on_startup),
         )
 
     def effective_source(self) -> str:
@@ -119,6 +127,7 @@ class STTSettings:
                 vad_threshold=data.get("vad_threshold", 0.5),
                 threads=data.get("threads", 1),
                 auto_space=data.get("auto_space", True),
+                preload_on_startup=data.get("preload_on_startup", True),
             ).normalized()
         except Exception:
             return cls()
@@ -157,6 +166,14 @@ def resolve_cached_earlybird_dir(repo_or_dir: str = DEFAULT_EARLYBIRD_REPO) -> O
     if local_candidate.is_dir():
         return local_candidate if _dir_has_earlybird_weights(local_candidate) else None
 
+    with _MODEL_LOCK:
+        cached_path = _RESOLVED_DIR_CACHE.get(source)
+    if cached_path is not None:
+        if _dir_has_earlybird_weights(cached_path):
+            return cached_path
+        with _MODEL_LOCK:
+            _RESOLVED_DIR_CACHE.pop(source, None)
+
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     try:
         from huggingface_hub import snapshot_download
@@ -165,9 +182,14 @@ def resolve_cached_earlybird_dir(repo_or_dir: str = DEFAULT_EARLYBIRD_REPO) -> O
             source,
             allow_patterns=list(EARLYBIRD_FILES),
             local_files_only=True,
+            token=False,
         )
         p = Path(cached)
-        return p if _dir_has_earlybird_weights(p) else None
+        if _dir_has_earlybird_weights(p):
+            with _MODEL_LOCK:
+                _RESOLVED_DIR_CACHE[source] = p
+            return p
+        return None
     except Exception:
         return None
 
@@ -184,10 +206,12 @@ def ensure_earlybird_downloaded(repo_or_dir: str = DEFAULT_EARLYBIRD_REPO) -> Pa
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     from huggingface_hub import snapshot_download
 
-    downloaded = snapshot_download(source, allow_patterns=list(EARLYBIRD_FILES))
+    downloaded = snapshot_download(source, allow_patterns=list(EARLYBIRD_FILES), token=False)
     p = Path(downloaded)
     if not _dir_has_earlybird_weights(p):
         raise FileNotFoundError(f"Downloaded model folder is missing earlybird.safetensors: {p}")
+    with _MODEL_LOCK:
+        _RESOLVED_DIR_CACHE[source] = p
     return p
 
 
@@ -211,15 +235,22 @@ def _load_vendor_earlybird_class() -> Any:
 
 
 def _get_earlybird_model(local_dir: Path, threads: int = 1) -> Any:
-    """Thread-safe lazy singleton loader keyed by (resolved_dir, threads)."""
-    key = (str(local_dir.resolve()), max(1, int(threads)))
+    """Thread-safe lazy singleton loader keyed by resolved directory path."""
+    key = str(local_dir.resolve())
+    num_threads = max(1, int(threads))
     with _MODEL_LOCK:
         cached = _MODEL_CACHE.get(key)
         if cached is not None:
+            try:
+                import torch
+
+                torch.set_num_threads(num_threads)
+            except Exception:
+                pass
             return cached
         os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
         earlybird_cls = _load_vendor_earlybird_class()
-        model = earlybird_cls.from_pretrained(str(local_dir), threads=key[1])
+        model = earlybird_cls.from_pretrained(str(local_dir), threads=num_threads)
         _MODEL_CACHE[key] = model
         return model
 
@@ -263,14 +294,19 @@ def _resample_to_16k_mono_f32(samples: np.ndarray, sr: int) -> np.ndarray:
     if sample_rate <= 0 or mono.size == 0 or sample_rate == TARGET_SAMPLE_RATE:
         return np.ascontiguousarray(mono, dtype=np.float32)
 
-    try:
-        from scipy.signal import resample_poly  # type: ignore
+    global _RESAMPLE_POLY_INIT, _RESAMPLE_POLY
+    if not _RESAMPLE_POLY_INIT:
+        try:
+            from scipy.signal import resample_poly as _rp  # type: ignore
 
+            _RESAMPLE_POLY = _rp
+        except ImportError:
+            _RESAMPLE_POLY = None
+        _RESAMPLE_POLY_INIT = True
+    if _RESAMPLE_POLY is not None:
         g = math.gcd(TARGET_SAMPLE_RATE, sample_rate)
-        out = resample_poly(mono, TARGET_SAMPLE_RATE // g, sample_rate // g)
+        out = _RESAMPLE_POLY(mono, TARGET_SAMPLE_RATE // g, sample_rate // g)
         return np.ascontiguousarray(np.clip(out, -1.0, 1.0), dtype=np.float32)
-    except ImportError:
-        pass
 
     # Pure-NumPy fallback with Hann-windowed sinc anti-aliasing filter.
     if sample_rate > TARGET_SAMPLE_RATE:
@@ -332,9 +368,28 @@ def list_input_devices() -> List[Dict[str, Any]]:
 
 def get_vad_backend_label() -> str:
     """Return a user-friendly label for the active VAD backend."""
-    if importlib.util.find_spec("silero_vad") is not None:
+    if (
+        importlib.util.find_spec("silero_vad") is not None
+        and importlib.util.find_spec("onnxruntime") is not None
+    ):
         return "Silero ONNX VAD"
     return "Energy RMS Fallback"
+
+
+def _get_cached_silero_vad() -> Tuple[Any, Any]:
+    """Thread-safe process-wide cache for the Silero ONNX VAD session."""
+    global _SILERO_VAD_MODEL, _SILERO_TORCH
+    with _SILERO_VAD_LOCK:
+        if _SILERO_VAD_MODEL is not None and _SILERO_TORCH is not None:
+            return _SILERO_VAD_MODEL, _SILERO_TORCH
+        import torch
+        from silero_vad import load_silero_vad
+
+        model = load_silero_vad(onnx=True)
+        model.reset_states()
+        _SILERO_TORCH = torch
+        _SILERO_VAD_MODEL = model
+        return _SILERO_VAD_MODEL, _SILERO_TORCH
 
 
 class _StreamingVAD:
@@ -348,11 +403,9 @@ class _StreamingVAD:
 
         if not force_rms:
             try:
-                import torch
-                from silero_vad import load_silero_vad
-
-                model = load_silero_vad(onnx=True)
-                model.reset_states()
+                model, torch = _get_cached_silero_vad()
+                with _SILERO_VAD_LOCK:
+                    model.reset_states()
                 self._torch = torch
                 self._silero_model = model
                 self.backend_name = "silero-onnx"
@@ -364,7 +417,8 @@ class _StreamingVAD:
     def reset(self) -> None:
         if self._silero_model is not None:
             try:
-                self._silero_model.reset_states()
+                with _SILERO_VAD_LOCK:
+                    self._silero_model.reset_states()
             except Exception:
                 pass
         else:
@@ -372,7 +426,8 @@ class _StreamingVAD:
 
     def score(self, frame_512: np.ndarray, threshold: float = 0.5) -> float:
         if self._silero_model is not None and self._torch is not None:
-            return float(self._silero_model(self._torch.from_numpy(frame_512), TARGET_SAMPLE_RATE).item())
+            with _SILERO_VAD_LOCK:
+                return float(self._silero_model(self._torch.from_numpy(frame_512), TARGET_SAMPLE_RATE).item())
 
         # Adaptive RMS energy fallback returning a probability-like score in [0, 1].
         rms = float(np.sqrt(np.mean(frame_512 * frame_512))) if frame_512.size else 0.0
@@ -404,6 +459,7 @@ class SpeechToTextManager:
         self._stream: Any = None
         self._capture_sr: int = TARGET_SAMPLE_RATE
         self._last_level_time: float = 0.0
+        self._prewarm_started: bool = False
         self._vad_backend: str = get_vad_backend_label()
 
         self._state_listeners: List[Callable[[str], None]] = []
@@ -657,8 +713,44 @@ class SpeechToTextManager:
         worker.start()
         return True
 
+    def prewarm_async(self) -> bool:
+        """Silently warm cached Earlybird and Silero ONNX weights in the background.
+
+        Never hits the network or emits UI state/error signals.
+        """
+        settings = self.settings.normalized()
+        if not settings.preload_on_startup:
+            return False
+        with self._lock:
+            if self._prewarm_started:
+                return False
+            self._prewarm_started = True
+
+        def _prewarm_worker() -> None:
+            try:
+                cached = resolve_cached_earlybird_dir(settings.effective_source())
+                if cached is None:
+                    return
+                _get_earlybird_model(cached, threads=settings.threads)
+                vad = _StreamingVAD()
+                with self._lock:
+                    self._vad_backend = (
+                        "Silero ONNX VAD"
+                        if vad.backend_name == "silero-onnx"
+                        else "Energy RMS Fallback"
+                    )
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_prewarm_worker,
+            name="note-processor-stt-prewarm",
+            daemon=True,
+        ).start()
+        return True
+
     def pause(self) -> None:
-        if not self.is_active or self._pause_event.is_set():
+        if self.state != "listening" or self._pause_event.is_set():
             return
         self._pause_event.set()
         self._emit_level(0.0, 0.0)
@@ -690,11 +782,13 @@ class SpeechToTextManager:
         self._drain_queue()
         self._discard_event.set()
 
-    def stop(self, timeout_s: float = 5.0) -> None:
-        """Stop microphone capture, finalize active utterance, and join worker."""
+    def stop(self, timeout_s: float = 5.0, wait: bool = True) -> None:
+        """Stop microphone capture, finalize active utterance, and optionally join worker."""
         self._stop_event.set()
         self._pause_event.clear()
         self._close_stream()
+        if not wait:
+            return
         with self._lock:
             worker = self._worker
         if worker is not None and worker is not threading.current_thread():
@@ -737,10 +831,34 @@ class SpeechToTextManager:
                 return
 
             stream = self._open_input_stream(stream_factory=stream_factory)
+            stopped_before_attach = False
             with self._lock:
-                self._stream = stream
+                if self._stop_event.is_set():
+                    stopped_before_attach = True
+                else:
+                    self._stream = stream
+            if stopped_before_attach:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                with self._lock:
+                    if self._worker is threading.current_thread():
+                        self._worker = None
+                self._emit_partial("", [])
+                self._emit_level(0.0, 0.0)
+                self._emit_state("idle")
+                self._emit_status("Speak-to-Text stopped")
+                return
         except Exception as exc:
             self._close_stream()
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
             self._emit_partial("", [])
             self._emit_level(0.0, 0.0)
             self._emit_state("error")
@@ -912,6 +1030,7 @@ class SpeechToTextManager:
                 if self._pause_event.is_set():
                     if speaking and eb_stream is not None:
                         _finalize_utterance()
+                    self._drain_queue()
                     vad_buf = np.empty(0, dtype=np.float32)
                     time.sleep(0.04)
                     continue
@@ -942,6 +1061,9 @@ class SpeechToTextManager:
                 _finalize_utterance()
         finally:
             self._close_stream()
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
             self._emit_partial("", [])
             self._emit_level(0.0, 0.0)
             self._emit_state("idle")

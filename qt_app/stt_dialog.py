@@ -60,6 +60,7 @@ class SpeakToTextPropertiesDialog(QDialog):
         self._test_stream: Any = None
         self._last_mic_emit = 0.0
         self._downloading = False
+        self._closing = False
 
         self._modelStatusSignal.connect(self._on_model_status_done)
         self._micLevelSignal.connect(self._on_mic_level)
@@ -154,6 +155,12 @@ class SpeakToTextPropertiesDialog(QDialog):
         self.auto_space_cb = QCheckBox("Automatically add a space between consecutive utterances", beh_box)
         beh_form.addRow("", self.auto_space_cb)
 
+        self.preload_cb = QCheckBox(
+            "Preload speech model in background at startup (when cached locally)",
+            beh_box,
+        )
+        beh_form.addRow("", self.preload_cb)
+
         verbatim_note = QLabel(
             "Transcription is strictly verbatim. Live words appear in the preview bar and are "
             "inserted into the Word document or AI Chat prompt when you pause or stop.",
@@ -185,6 +192,7 @@ class SpeakToTextPropertiesDialog(QDialog):
         self.vad_spin.setValue(s.vad_threshold)
         self.threads_spin.setValue(s.threads)
         self.auto_space_cb.setChecked(s.auto_space)
+        self.preload_cb.setChecked(s.preload_on_startup)
 
     def _populate_devices(self, _checked: bool = False, selected_index: Optional[int] = None) -> None:
         if selected_index is None:
@@ -231,13 +239,22 @@ class SpeakToTextPropertiesDialog(QDialog):
             try:
                 folder = ensure_earlybird_downloaded(src)
                 size_mb = get_dir_size_mb(folder)
-                self._modelStatusSignal.emit(True, f"Earlybird-29M — Cached locally ({size_mb:.1f} MB)")
+                if not self._closing:
+                    self._modelStatusSignal.emit(True, f"Earlybird-29M — Cached locally ({size_mb:.1f} MB)")
+            except RuntimeError:
+                pass
             except Exception as exc:
-                self._modelStatusSignal.emit(False, f"Model check failed: {exc}")
+                if not self._closing:
+                    try:
+                        self._modelStatusSignal.emit(False, f"Model check failed: {exc}")
+                    except RuntimeError:
+                        pass
 
         threading.Thread(target=_worker, daemon=True, name="stt-model-verify").start()
 
     def _on_model_status_done(self, ok: bool, message: str) -> None:
+        if self._closing:
+            return
         self._downloading = False
         self.download_btn.setEnabled(True)
         self.model_status_label.setText(message)
@@ -245,6 +262,8 @@ class SpeakToTextPropertiesDialog(QDialog):
             QMessageBox.warning(self, "Earlybird Model", message)
 
     def _on_mic_level(self, val: int) -> None:
+        if self._closing:
+            return
         self.mic_meter.setValue(max(0, min(100, int(val))))
 
     def _stop_test_mic(self) -> None:
@@ -286,7 +305,11 @@ class SpeakToTextPropertiesDialog(QDialog):
                 self._last_mic_emit = now
                 arr = np.asarray(indata, dtype=np.float32)
                 rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
-                self._micLevelSignal.emit(min(100, int(round(rms * 400.0))))
+                if not self._closing:
+                    try:
+                        self._micLevelSignal.emit(min(100, int(round(rms * 400.0))))
+                    except RuntimeError:
+                        pass
 
             try:
                 stream = sd.InputStream(samplerate=16000, channels=1, dtype="float32", device=dev_idx, callback=_cb)
@@ -312,14 +335,22 @@ class SpeakToTextPropertiesDialog(QDialog):
             vad_threshold=float(self.vad_spin.value()),
             threads=int(self.threads_spin.value()),
             auto_space=bool(self.auto_space_cb.isChecked()),
+            preload_on_startup=bool(self.preload_cb.isChecked()),
         )
         self.manager.update_settings(updated, persist=True)
         self.accept()
 
+    def done(self, result: int) -> None:
+        self._closing = True
+        self._stop_test_mic()
+        super().done(result)
+
     def closeEvent(self, event) -> None:
+        self._closing = True
         self._stop_test_mic()
         super().closeEvent(event)
 
     def reject(self) -> None:
+        self._closing = True
         self._stop_test_mic()
         super().reject()

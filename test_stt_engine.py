@@ -11,12 +11,18 @@ import unittest
 
 import numpy as np
 
+from unittest.mock import patch
+
 from core.stt_engine import (
     DEFAULT_EARLYBIRD_REPO,
     STTSettings,
     SpeechToTextManager,
+    _MODEL_CACHE,
+    _RESOLVED_DIR_CACHE,
     _StreamingVAD,
+    _get_earlybird_model,
     _resample_to_16k_mono_f32,
+    get_vad_backend_label,
     resolve_cached_earlybird_dir,
 )
 
@@ -63,6 +69,7 @@ class TestSTTEngineUnits(unittest.TestCase):
                 vad_threshold=1.8,
                 threads=32,
                 auto_space=False,
+                preload_on_startup=False,
             )
             s.save(cfg)
             loaded = STTSettings.load(cfg)
@@ -72,6 +79,94 @@ class TestSTTEngineUnits(unittest.TestCase):
             self.assertEqual(loaded.vad_threshold, 0.90)
             self.assertEqual(loaded.threads, 8)
             self.assertFalse(loaded.auto_space)
+            self.assertFalse(loaded.preload_on_startup)
+
+    def test_vad_label_checks_onnxruntime(self):
+        real_find_spec = __import__("importlib.util", fromlist=["find_spec"]).find_spec
+
+        def _fake_find_spec(name, package=None):
+            if name == "onnxruntime":
+                return None
+            return real_find_spec(name, package)
+
+        with patch("core.stt_engine.importlib.util.find_spec", side_effect=_fake_find_spec):
+            self.assertEqual(get_vad_backend_label(), "Energy RMS Fallback")
+
+    def test_model_cache_single_entry_across_threads(self):
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td)
+            calls = []
+
+            class _FakeEB:
+                @staticmethod
+                def from_pretrained(path, threads=1):
+                    calls.append((path, threads))
+                    return object()
+
+            saved_cache = dict(_MODEL_CACHE)
+            try:
+                _MODEL_CACHE.clear()
+                with (
+                    patch("core.stt_engine._load_vendor_earlybird_class", return_value=_FakeEB),
+                    patch("torch.set_num_threads") as mock_set_threads,
+                ):
+                    m1 = _get_earlybird_model(model_dir, threads=1)
+                    m2 = _get_earlybird_model(model_dir, threads=4)
+                    self.assertIs(m1, m2)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(_MODEL_CACHE), 1)
+                    mock_set_threads.assert_called_with(4)
+            finally:
+                _MODEL_CACHE.clear()
+                _MODEL_CACHE.update(saved_cache)
+
+    def test_resolved_dir_cache_avoids_repeated_snapshot_download(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_dir = Path(td)
+            (fake_dir / "earlybird.safetensors").write_bytes(b"ok")
+            repo = "test-org/fake-earlybird-cache-check"
+            saved = dict(_RESOLVED_DIR_CACHE)
+            try:
+                _RESOLVED_DIR_CACHE.pop(repo, None)
+                with patch("huggingface_hub.snapshot_download", return_value=str(fake_dir)) as mock_dl:
+                    p1 = resolve_cached_earlybird_dir(repo)
+                    p2 = resolve_cached_earlybird_dir(repo)
+                    self.assertEqual(p1, fake_dir)
+                    self.assertEqual(p2, fake_dir)
+                    self.assertEqual(mock_dl.call_count, 1)
+                    self.assertEqual(mock_dl.call_args.kwargs.get("token"), False)
+            finally:
+                _RESOLVED_DIR_CACHE.clear()
+                _RESOLVED_DIR_CACHE.update(saved)
+
+    def test_pause_ignored_during_loading_and_drains_queue(self):
+        mgr = SpeechToTextManager(settings=STTSettings())
+        mgr._emit_state("loading")
+        mgr.pause()
+        self.assertEqual(mgr.state, "loading")
+        self.assertFalse(mgr._pause_event.is_set())
+
+        mgr._enqueue_pcm(np.zeros(512, dtype=np.float32))
+        self.assertFalse(mgr._queue.empty())
+        mgr._drain_queue()
+        self.assertTrue(mgr._queue.empty())
+
+    def test_properties_dialog_closing_guards_background_signal(self):
+        from PySide6.QtWidgets import QApplication
+        from qt_app.stt_dialog import SpeakToTextPropertiesDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            mgr = SpeechToTextManager(settings=STTSettings(local_model_dir=td))
+            dlg = SpeakToTextPropertiesDialog(manager=mgr)
+            dlg.done(0)
+            self.assertTrue(dlg._closing)
+            # Calling slot after closing must be a safe no-op (no QMessageBox).
+            with patch("qt_app.stt_dialog.QMessageBox.warning") as mock_warn:
+                dlg._on_model_status_done(False, "late failure")
+                mock_warn.assert_not_called()
+            dlg.deleteLater()
+            app.processEvents()
 
     def test_resampling_without_scipy(self):
         # 16 kHz passthrough
