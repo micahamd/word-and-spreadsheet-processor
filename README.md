@@ -1,6 +1,6 @@
 # Word and Spreadsheet Processor
 
-**Word and Spreadsheet Processor** brings a Word-style document editor, a multi-sheet spreadsheet workspace, a built-in AI assistant, and offline read-aloud dictation together in one desktop app. Write reports, review edits with colleagues offline, crunch numbers, and export polished files from a single tabbed window.
+**Word and Spreadsheet Processor** brings a Word-style document editor, a multi-sheet spreadsheet workspace, a built-in AI assistant, offline Speak-to-Text voice typing, and offline read-aloud dictation together in one desktop app. Write reports, review edits with colleagues offline, crunch numbers, and export polished files from a single tabbed window.
 
 Repository: [github.com/micahamd/word-and-spreadsheet-processor](https://github.com/micahamd/word-and-spreadsheet-processor)
 
@@ -49,9 +49,11 @@ Manage Excel workbooks with bottom worksheet tabs, formulas, formatting, conditi
 - **Context You Control**: Choose whether to include the active document, comments, tracked changes, chat history, attachments, or other open tabs using the checkboxes and **Other Tabs** menu. The full selected content is sent without hidden truncation—use the token counter at the top to see the size of your request.
 - **Safe Review Before Applying**: Ask questions naturally, review suggested document edits as tracked changes, apply comment updates, or preview spreadsheet edits before they change your sheet.
 
-### Read Aloud & Voice Cloning
-- **Listen Offline**: Read selected text, whole documents, spreadsheet values, or AI replies aloud in the background.
-- **Custom Voices**: Open **Dictation Properties** to choose an instant Windows preset voice, a Reverb neural voice, or a custom cloned voice.
+### Voice: Speak-to-Text & Read Aloud
+- **Speak-to-Text (Offline Voice Typing)**: Dictate directly into **Word documents** or the **AI Chat** prompt using the lightweight (~17 MB) local Earlybird speech model—no internet connection required after the first download. Spreadsheet cells are intentionally left untouched during dictation.
+- **Clean Live Preview**: Words appear in a compact bar above the status line while you speak (with **Pause**, **Discard**, **Stop**, and **Properties** controls). Each finished phrase inserts cleanly when you pause, supports Track Changes, and undoes in a single step.
+- **Faster Startup**: Once the speech model is cached locally, it can quietly preload in the background when the app opens so voice typing starts promptly. Toggle this anytime under **Speak-to-Text Properties**.
+- **Read Aloud & Voice Cloning**: Read selected text, whole documents, spreadsheet values, or AI replies aloud in the background. Open **Dictation Properties** to choose an instant Windows preset voice, a Reverb neural voice, or a custom cloned voice.
 
 ### Themes & Customization
 - Switch between Light, Dark, and preset color themes and pick your preferred accent color. Menus, panels, and buttons automatically adapt to stay legible.
@@ -91,11 +93,13 @@ python run_word_processor.py
 | | Open / Save / Save As | `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` |
 | | Print Preview / Close Tab | `Ctrl+P` / `Ctrl+W` |
 | **Documents** | Bold / Italic / Underline | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` |
+| | Insert / Edit Hyperlink | `Ctrl+Shift+K` |
 | | Source View / Find / Command Palette | `Ctrl+E` / `Ctrl+F` / `Ctrl+K` |
 | **Spreadsheets** | Jump / Select Across Data | `Ctrl+Arrow` / `Ctrl+Shift+Arrow` |
 | | First / Last Cell | `Ctrl+Home` / `Ctrl+End` |
 | | Zoom In / Out / Reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (or `Ctrl+Scroll`) |
-| **AI & Read Aloud** | Toggle AI Assistant | `Ctrl+Shift+A` |
+| **AI & Voice** | Toggle AI Assistant | `Ctrl+Shift+A` |
+| | Speak-to-Text (Start / Stop) | `Ctrl+Alt+S` |
 | | Read Aloud / Stop | `Ctrl+Alt+D` |
 
 ---
