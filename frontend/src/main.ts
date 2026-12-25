@@ -1872,6 +1872,23 @@ editorRootEl?.addEventListener('contextmenu', (ev: MouseEvent) => {
     timestamp: Date.now(),
   };
 
+  if (linkEl && coordsPos !== null) {
+    const activeLink = getActiveLinkInfo();
+    const sel = editor.state.selection;
+    const alreadyInLink =
+      activeLink !== null && sel.from >= activeLink.from && sel.to <= activeLink.to &&
+      coordsPos >= activeLink.from && coordsPos <= activeLink.to;
+    if (!alreadyInLink) {
+      try {
+        editor.view.dispatch(
+          editor.state.tr.setSelection(TextSelection.near(editor.state.doc.resolve(coordsPos)))
+        );
+      } catch {
+        // Ignore if link coords cannot resolve.
+      }
+    }
+  }
+
   const fig = targetEl?.closest?.('figure.resizable-image-wrapper, figure.shape-block-wrapper') as HTMLElement | null;
   if (!fig) return;
   const wantType = fig.classList.contains('shape-block-wrapper') ? 'shapeBlock' : 'image';
@@ -2621,21 +2638,29 @@ function execCommand(cmd: string, args?: any): boolean {
         return true;
       }
 
-      if (existingLink && customText && customText !== existingLink.text && from === to) {
+      if (existingLink && from >= existingLink.from && to <= existingLink.to) {
         const linkMarkType = editor.state.schema.marks.link;
         if (!linkMarkType) return false;
+        const samplePos = Math.min(existingLink.from + 1, existingLink.to);
         const baseMarks = editor.state.doc
-          .resolve(existingLink.from)
+          .resolve(samplePos)
           .marks()
           .filter((m) => m.type !== linkMarkType);
-        const node = editor.state.schema.text(customText, [
-          ...baseMarks,
-          linkMarkType.create({ href }),
-        ]);
-        const tr = editor.state.tr.replaceWith(existingLink.from, existingLink.to, node);
-        tr.setSelection(TextSelection.create(tr.doc, existingLink.from + customText.length));
-        tr.setStoredMarks(baseMarks);
-        editor.view.dispatch(tr);
+        if (customText && customText !== existingLink.text) {
+          const node = editor.state.schema.text(customText, [
+            ...baseMarks,
+            linkMarkType.create({ href }),
+          ]);
+          const tr = editor.state.tr.replaceWith(existingLink.from, existingLink.to, node);
+          tr.setSelection(TextSelection.create(tr.doc, existingLink.from + customText.length));
+          tr.setStoredMarks(baseMarks);
+          editor.view.dispatch(tr);
+        } else {
+          const tr = editor.state.tr
+            .removeMark(existingLink.from, existingLink.to, linkMarkType)
+            .addMark(existingLink.from, existingLink.to, linkMarkType.create({ href }));
+          editor.view.dispatch(tr);
+        }
         editor.view.focus();
         emitDocumentDerivedUpdates();
         return true;
@@ -2800,6 +2825,7 @@ const editorAPI = {
     lastStatsJson = '';
     lastTrackChangesJson = '';
     try {
+      currentPageSetup = { ...DEFAULT_PAGE_SETUP };
       applyPageSetupToDOM(data.page_setup || DEFAULT_PAGE_SETUP);
       setResolvedComments(resolvedIds);
       setCaptionNumberingLocked(Boolean(data && data.lockCaptionNumbering));
@@ -3079,9 +3105,11 @@ const editorAPI = {
     const { from, to } = editor.state.selection;
     const tr = editor.state.tr;
     const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
+    let endPos = from;
     if (tcEnabled) {
-      applyTrackedTextReplacement(editor, tr, from, to, raw);
+      endPos = applyTrackedTextReplacement(editor, tr, from, to, raw);
     } else {
+      const stepStart = tr.steps.length;
       const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const parent = tr.doc.resolve(from).parent;
       if (parent.type.name === 'codeBlock') {
@@ -3104,7 +3132,9 @@ const editorAPI = {
           tr.delete(from, to);
         }
       }
+      endPos = tr.mapping.slice(stepStart).map(to, 1);
     }
+    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(tr.doc.content.size, endPos))), -1));
     editor.view.dispatch(tr);
     return true;
   },
@@ -3117,16 +3147,41 @@ const editorAPI = {
     const tr = editor.state.tr;
     const $from = tr.doc.resolve(from);
     let toInsert = raw;
-    if (autoSpace && $from.parentOffset > 0) {
-      const prevChar = $from.parent.textBetween(Math.max(0, $from.parentOffset - 1), $from.parentOffset);
+    if (autoSpace && $from.parent.isTextblock && $from.parentOffset > 0) {
+      let prevChar = '';
+      let cursor = 0;
+      const delType = editor.state.schema.marks.deletion;
+      const childInfos: Array<{ end: number; text: string; isDel: boolean }> = [];
+      $from.parent.forEach((child, offset) => {
+        if (child.isText) {
+          const isDel = Boolean(delType && child.marks.some((m) => m.type === delType));
+          childInfos.push({ end: offset + child.nodeSize, text: child.text || '', isDel });
+        } else {
+          childInfos.push({ end: offset + child.nodeSize, text: ' ', isDel: false });
+        }
+        cursor = offset + child.nodeSize;
+      });
+      void cursor;
+      for (let i = childInfos.length - 1; i >= 0; i -= 1) {
+        const ci = childInfos[i];
+        const startOff = ci.end - ci.text.length;
+        if (startOff >= $from.parentOffset || ci.isDel) continue;
+        const limit = Math.min(ci.text.length, $from.parentOffset - startOff);
+        if (limit > 0) {
+          prevChar = ci.text[limit - 1];
+          break;
+        }
+      }
       if (prevChar && !/\s/.test(prevChar) && !/^[.,!?;:)\]}]/.test(raw)) {
         toInsert = ` ${raw}`;
       }
     }
     const tcEnabled = Boolean((editor.storage as unknown as Record<string, { enabled?: boolean }>).trackChanges?.enabled);
+    let endPos = from;
     if (tcEnabled) {
-      applyTrackedTextReplacement(editor, tr, from, to, toInsert);
+      endPos = applyTrackedTextReplacement(editor, tr, from, to, toInsert);
     } else {
+      const stepStart = tr.steps.length;
       const normalized = toInsert.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const parent = $from.parent;
       if (parent.type.name === 'codeBlock') {
@@ -3149,10 +3204,13 @@ const editorAPI = {
           tr.delete(from, to);
         }
       }
+      endPos = tr.mapping.slice(stepStart).map(to, 1);
     }
+    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(tr.doc.content.size, endPos))), -1));
     closeHistory(tr);
     tr.scrollIntoView();
     editor.view.dispatch(tr);
+    editor.view.dispatch(closeHistory(editor.state.tr));
     return true;
   },
 
@@ -3497,8 +3555,7 @@ const editorAPI = {
     const item = outline[Number(index)];
     if (!item) return false;
     scrollSelectionIntoView(item.pos + 1, item.pos + 1);
-    const domHeadings = document.querySelectorAll<HTMLElement>('#editor .ProseMirror h1, #editor .ProseMirror h2, #editor .ProseMirror h3, #editor .ProseMirror h4, #editor .ProseMirror h5, #editor .ProseMirror h6');
-    const targetEl = domHeadings[Number(index)];
+    const targetEl = editor.view.nodeDOM(item.pos) as HTMLElement | null;
     targetEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     return true;
   },

@@ -1027,6 +1027,10 @@ export const ResizableImage = Image.extend({
 
         img.style.width = `${latestW}px`;
         img.style.height = `${latestH}px`;
+        const rot = Number(currentNode.attrs.rotation) || 0;
+        if (rot !== 0) {
+          applyImageBoxRotation(latestW, latestH, rot);
+        }
       };
 
       const onPointerEnd = () => {
@@ -1069,8 +1073,9 @@ export const ResizableImage = Image.extend({
           ev.stopPropagation();
 
           const rect = img.getBoundingClientRect();
-          const layoutW = img.offsetWidth || rect.width || 240;
-          scaleFactor = layoutW > 0 && rect.width > 0 ? rect.width / layoutW : 1;
+          const edRect = editor.view.dom.getBoundingClientRect();
+          const edW = editor.view.dom.offsetWidth || edRect.width || 240;
+          scaleFactor = edW > 0 && edRect.width > 0 ? edRect.width / edW : 1;
 
           const editorStyle = window.getComputedStyle(editor.view.dom);
           const padL = parseFloat(editorStyle.paddingLeft || '0') || 0;
@@ -2535,8 +2540,9 @@ export const ShapeBlock = Node.create({
           latestH = clamp(Math.round(startH + signY * dy), 20, 900);
         }
 
-        box.style.width = `${latestW}px`;
-        box.style.height = `${latestH}px`;
+        const { rotW, rotH } = rotatedBoxDims(latestW, latestH, a.rotation);
+        box.style.width = `${rotW}px`;
+        box.style.height = `${rotH}px`;
         renderShapeSvg(svgEl, { ...a, width: latestW, height: latestH });
         sizeBadge.textContent = `${latestW} × ${latestH} px`;
       };

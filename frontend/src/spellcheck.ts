@@ -68,6 +68,7 @@ let popoverOutsideBound = false;
 // false = valid word; null = misspelled pending suggestions; string[] = loaded suggestions
 const knownWordsCache = new Map<string, false | string[] | null>();
 let lastSentDeltaBatch = new Set<string>();
+let fullScanInFlight = false;
 let groupSeq = 0;
 let needsFullScan = true;
 let dirtyRanges: Array<[number, number]> = [];
@@ -401,8 +402,15 @@ function scheduleSpellcheckRequest(view: EditorView): void {
         return;
       }
 
+      fullScanInFlight = true;
       lastSentDeltaBatch = new Set(uncheckedWords);
       activeOptions.onRequestSpellcheck?.(uncheckedWords);
+      return;
+    }
+
+    if (fullScanInFlight) {
+      needsFullScan = true;
+      scheduleSpellcheckRequest(view);
       return;
     }
 
@@ -687,6 +695,7 @@ export function setSpellcheckEnabled(view: EditorView, enabled: boolean): boolea
   if (flag) {
     knownWordsCache.clear();
     lastSentDeltaBatch.clear();
+    fullScanInFlight = false;
     needsFullScan = true;
     dirtyRanges = [];
     pendingDeltaRanges = null;
@@ -727,6 +736,7 @@ export function applySpellcheckResults(
   }
 
   const wasDeltaBatch = lastSentDeltaBatch.size > 0;
+  fullScanInFlight = false;
   let nextMap: Record<string, MisspelledEntry>;
   if (wasDeltaBatch) {
     nextMap = { ...prev.misspelledMap };
@@ -954,6 +964,7 @@ export function resetSpellcheckDocumentState(view: EditorView): void {
   const prev = spellcheckPluginKey.getState(view.state);
   if (!prev) return;
   lastSentDeltaBatch.clear();
+  fullScanInFlight = false;
   closeSpellcheckPopover();
   const tr = view.state.tr
     .setMeta('loadPayload', true)
@@ -1032,16 +1043,21 @@ export const SpellcheckExtension = Extension.create<SpellcheckOptions>({
               const touched: Array<[number, number]> = [];
               for (let i = 0; i < tr.steps.length; i += 1) {
                 const rest = tr.mapping.slice(i + 1);
+                let hadMapRanges = false;
                 tr.mapping.maps[i].forEach((_os, _oe, newStart, newEnd) => {
+                  hadMapRanges = true;
                   const mappedStart = rest.map(newStart, -1);
                   const mappedEnd = rest.map(newEnd, 1);
                   touched.push([Math.min(mappedStart, mappedEnd), Math.max(mappedStart, mappedEnd)]);
                 });
-                const stepAny = tr.steps[i] as { from?: unknown; to?: unknown };
-                if (typeof stepAny.from === 'number' && typeof stepAny.to === 'number') {
-                  const mappedStart = rest.map(stepAny.from, -1);
-                  const mappedEnd = rest.map(stepAny.to, 1);
-                  touched.push([Math.min(mappedStart, mappedEnd), Math.max(mappedStart, mappedEnd)]);
+                if (!hadMapRanges) {
+                  const stepAny = tr.steps[i] as { from?: unknown; to?: unknown };
+                  if (typeof stepAny.from === 'number' && typeof stepAny.to === 'number') {
+                    const fromHere = tr.mapping.slice(i);
+                    const mappedStart = fromHere.map(stepAny.from, -1);
+                    const mappedEnd = fromHere.map(stepAny.to, 1);
+                    touched.push([Math.min(mappedStart, mappedEnd), Math.max(mappedStart, mappedEnd)]);
+                  }
                 }
               }
 

@@ -90,6 +90,37 @@ function computePageMetrics(pageSetup: PageSetupLike): {
 }
 
 let lastRenderKey = '';
+let activeDragCleanup: (() => void) | null = null;
+
+function registerDrag(
+  onMove: (ev: MouseEvent) => void,
+  onUp: () => void
+): void {
+  if (activeDragCleanup) {
+    activeDragCleanup();
+    activeDragCleanup = null;
+  }
+  const cleanup = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', handleUp);
+    window.removeEventListener('blur', handleBlur);
+    if (activeDragCleanup === cleanup) {
+      activeDragCleanup = null;
+    }
+  };
+  const handleUp = () => {
+    cleanup();
+    onUp();
+  };
+  const handleBlur = () => {
+    cleanup();
+    renderRuler();
+  };
+  activeDragCleanup = cleanup;
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', handleUp);
+  window.addEventListener('blur', handleBlur);
+}
 
 // ---------------------------------------------------------------------------
 // Rendering
@@ -98,6 +129,10 @@ let lastRenderKey = '';
 function renderRuler(): void {
   const container = state.container;
   if (!container) return;
+  if (activeDragCleanup) {
+    activeDragCleanup();
+    activeDragCleanup = null;
+  }
 
   if (!state.visible) {
     if (lastRenderKey === 'hidden') return;
@@ -226,8 +261,6 @@ function renderRuler(): void {
       };
 
       const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
         const remaining = tabStops.filter((_, i) => i !== idx);
         const nextStops = removed
           ? remaining
@@ -237,8 +270,7 @@ function renderRuler(): void {
         state.callbacks?.onTabStopsChanged(nextStops);
       };
 
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      registerDrag(onMove, onUp);
     });
 
     track.appendChild(tabEl);
@@ -263,15 +295,12 @@ function renderRuler(): void {
     };
 
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       state.leftMarginPx = newLeft;
       renderRuler();
       state.callbacks?.onMarginsChanged(roundInches(newLeft), roundInches(state.rightMarginPx));
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    registerDrag(onMove, onUp);
   });
   track.appendChild(leftMarginHandle);
 
@@ -294,15 +323,12 @@ function renderRuler(): void {
     };
 
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       state.rightMarginPx = newRight;
       renderRuler();
       state.callbacks?.onMarginsChanged(roundInches(state.leftMarginPx), roundInches(newRight));
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    registerDrag(onMove, onUp);
   });
   track.appendChild(rightMarginHandle);
 
@@ -325,15 +351,12 @@ function renderRuler(): void {
     };
 
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       state.firstLineIndentPx = newFirstLine;
       renderRuler();
       state.callbacks?.onIndentsChanged(state.leftIndentPx, newFirstLine);
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    registerDrag(onMove, onUp);
   });
   track.appendChild(firstLineHandle);
 
@@ -358,15 +381,13 @@ function renderRuler(): void {
     };
 
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       state.leftIndentPx = newLeftIndent;
+      state.firstLineIndentPx = clamp(state.firstLineIndentPx, -newLeftIndent, contentWidthPx - newLeftIndent - 24);
       renderRuler();
       state.callbacks?.onIndentsChanged(newLeftIndent, state.firstLineIndentPx);
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    registerDrag(onMove, onUp);
   });
   track.appendChild(leftIndentHandle);
 

@@ -265,7 +265,7 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
           handleKeyDown(view, event) {
             if (!storage.enabled) return false;
             if (event.key !== 'Backspace' && event.key !== 'Delete') return false;
-            if (event.ctrlKey || event.metaKey || event.altKey) return false;
+            if (event.metaKey || event.altKey) return false;
 
             const { state } = view;
             if (state.selection instanceof NodeSelection) return false;
@@ -276,6 +276,60 @@ export const TrackChangesExtension = Extension.create<Record<string, never>, Tra
             const { from, to, empty } = state.selection;
             const author = storage.author || 'User';
             const date = nowIsoUtc();
+
+            if (event.ctrlKey && empty) {
+              const $from = state.selection.$from;
+              if (!$from.parent.isTextblock || !$from.parent.type.allowsMarkType(delType)) return false;
+              const blockStart = $from.start();
+              const blockText = $from.parent.textBetween(0, $from.parent.content.size, '\n', '\0');
+              const off = $from.parentOffset;
+              let delFrom = from;
+              let delTo = from;
+              if (event.key === 'Backspace') {
+                if (off <= 0) return false;
+                let idx = off;
+                while (idx > 0 && /\s/.test(blockText[idx - 1])) idx -= 1;
+                if (idx > 0 && /\w/.test(blockText[idx - 1])) {
+                  while (idx > 0 && /\w/.test(blockText[idx - 1])) idx -= 1;
+                } else {
+                  while (idx > 0 && !/\s/.test(blockText[idx - 1]) && !/\w/.test(blockText[idx - 1])) idx -= 1;
+                }
+                delFrom = blockStart + idx;
+              } else {
+                if (off >= blockText.length) return false;
+                let idx = off;
+                while (idx < blockText.length && /\s/.test(blockText[idx])) idx += 1;
+                if (idx < blockText.length && /\w/.test(blockText[idx])) {
+                  while (idx < blockText.length && /\w/.test(blockText[idx])) idx += 1;
+                } else {
+                  while (idx < blockText.length && !/\s/.test(blockText[idx]) && !/\w/.test(blockText[idx])) idx += 1;
+                }
+                delTo = blockStart + idx;
+              }
+              if (delFrom >= delTo) return false;
+              const tr = state.tr;
+              const delMark = delType.create({
+                changeId: nextChangeId('del'),
+                author,
+                date,
+              });
+              const mappedEnd = markRangeDeletedOrRemoveInsertions(
+                state.doc,
+                tr,
+                delFrom,
+                delTo,
+                delMark,
+                'insertion',
+                'deletion'
+              );
+              const targetPos = event.key === 'Backspace' ? Math.min(delFrom, tr.doc.content.size) : mappedEnd;
+              tr.setSelection(
+                TextSelection.near(tr.doc.resolve(Math.max(0, Math.min(targetPos, tr.doc.content.size))))
+              );
+              view.dispatch(tr);
+              return true;
+            }
+            if (event.ctrlKey) return false;
 
             if (!empty) {
               let hasText = false;
@@ -789,11 +843,12 @@ export function applyTrackedTextReplacement(
   const author = tcStorage?.author || 'User';
   const date = nowIsoUtc();
 
-  const mappedFrom = tr.mapping.map(from);
-  const mappedTo = tr.mapping.map(to);
+  const mappedFrom = tr.mapping.map(from, 1);
+  const mappedTo = Math.max(mappedFrom, tr.mapping.map(to, -1));
   let insertPos = mappedFrom;
 
   if (mappedFrom < mappedTo) {
+    const stepStart = tr.steps.length;
     const ops: Array<{ from: number; to: number; delIns: boolean }> = [];
     tr.doc.nodesBetween(mappedFrom, mappedTo, (node, pos, parent) => {
       if (!node.isText) return;
@@ -817,7 +872,7 @@ export function applyTrackedTextReplacement(
         tr.addMark(op.from, op.to, delMark);
       }
     }
-    insertPos = tr.mapping.map(mappedTo);
+    insertPos = tr.mapping.slice(stepStart).map(mappedTo, -1);
   }
 
   if (!replacement) return insertPos;
@@ -835,6 +890,24 @@ export function applyTrackedTextReplacement(
   }
 
   const lines = replacement.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  if (!targetParent.isTextblock && schema.nodes.paragraph) {
+    const paraType = schema.nodes.paragraph;
+    const pBaseMarks = (editor.state.storedMarks ?? []).filter(
+      (m) => m.type !== insType && m.type !== delType && paraType.allowsMarkType(m.type)
+    );
+    const pMarks = paraType.allowsMarkType(insType) ? [...pBaseMarks, insMark] : pBaseMarks;
+    const pNodes: PMNode[] = [];
+    const hardBreakType = schema.nodes.hardBreak;
+    lines.forEach((ln, idx) => {
+      if (ln) pNodes.push(schema.text(ln, pMarks));
+      if (idx < lines.length - 1 && hardBreakType) pNodes.push(hardBreakType.create());
+    });
+    const paraNode = paraType.create(null, pNodes);
+    const inlineSize = pNodes.reduce((sum, n) => sum + n.nodeSize, 0);
+    tr.insert(insertPos, paraNode);
+    return insertPos + 1 + inlineSize;
+  }
+
   const nodes: PMNode[] = [];
   const hardBreakType = schema.nodes.hardBreak;
   lines.forEach((ln, idx) => {
