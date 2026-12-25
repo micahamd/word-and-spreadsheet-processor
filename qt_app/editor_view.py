@@ -691,6 +691,31 @@ class WordDocumentTab(QWidget):
             except Exception:
                 pass
         self._export_helper_tabs.clear()
+        page = getattr(self, "_page", None)
+        self._page = None
+        if page is not None:
+            try:
+                page.setWebChannel(None)
+            except Exception:
+                pass
+            try:
+                if getattr(self, "web_view", None) is not None:
+                    self.web_view.setParent(None)
+            except Exception:
+                pass
+            try:
+                page.setParent(None)
+            except Exception:
+                pass
+            try:
+                del page
+            except Exception:
+                pass
+            try:
+                if getattr(self, "web_view", None) is not None:
+                    self.web_view.deleteLater()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Bridge Signal Handlers
@@ -942,6 +967,8 @@ class WordDocumentTab(QWidget):
             timer.stop()
             if loop in self._active_loops:
                 self._active_loops.remove(loop)
+            timer.deleteLater()
+            loop.deleteLater()
 
         return result_box["value"]
 

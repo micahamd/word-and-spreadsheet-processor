@@ -259,7 +259,7 @@ class AIDiffPreviewDialog(QDialog):
         banner.setFrameShape(QFrame.Shape.StyledPanel)
         banner.setStyleSheet(
             f"QFrame {{ background-color: {pal['banner_bg']}; border: 1px solid {pal['banner_border']}; "
-            "border-radius: 6px; padding: 8px 12px; }}"
+            "border-radius: 6px; padding: 8px 12px; }"
         )
         banner_layout = QHBoxLayout(banner)
         banner_layout.setContentsMargins(8, 6, 8, 6)

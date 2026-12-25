@@ -2999,18 +2999,24 @@ class NoteProcessorWindow(QMainWindow):
             self.settings["page_size"] = val
             self._persist_settings()
             doc.set_page_setup({"page_size": val})
+            if hasattr(self.ribbon, "syncPageSetup"):
+                self.ribbon.syncPageSetup(doc._page_setup)
             self.navigator_dock.update_page_setup(doc._page_setup)
         elif action == "page_margin_changed":
             val = str(payload or "Normal")
             self.settings["page_margin"] = val
             self._persist_settings()
             doc.set_page_setup({"margin": val})
+            if hasattr(self.ribbon, "syncPageSetup"):
+                self.ribbon.syncPageSetup(doc._page_setup)
             self.navigator_dock.update_page_setup(doc._page_setup)
         elif action == "page_orientation_changed":
             val = "landscape" if str(payload).lower() == "landscape" else "portrait"
             self.settings["page_orientation"] = val
             self._persist_settings()
             doc.set_page_setup({"orientation": val})
+            if hasattr(self.ribbon, "syncPageSetup"):
+                self.ribbon.syncPageSetup(doc._page_setup)
             self.navigator_dock.update_page_setup(doc._page_setup)
         elif action == "columns_changed":
             try:
@@ -5465,7 +5471,10 @@ class NoteProcessorWindow(QMainWindow):
             "Ctrl+B / I / U: Bold / Italic / Underline\n"
             "Ctrl+Z / Y: Undo / Redo\n"
             "Ctrl+Arrows / Ctrl+Home / Ctrl+End: Jump to data edge (Spreadsheet)\n"
-            "Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+Scroll: Zoom",
+            "Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+Scroll: Zoom\n"
+            "Ctrl+Shift+A: Toggle AI Assistant\n"
+            "Ctrl+Alt+D: Read Aloud / Stop\n"
+            "Ctrl+Alt+S: Speak-to-Text (Start / Stop)",
         )
 
     def _show_about_dialog(self) -> None:
@@ -5474,7 +5483,7 @@ class NoteProcessorWindow(QMainWindow):
             "About MarkItDown Word & Spreadsheet Processor",
             "PySide6 + TipTap WYSIWYG Word Processor & Formula Spreadsheet Shell.\n"
             "Supports .docx (with comments & Track Changes), .md, .xlsx/.csv/.tsv/.mdsheet, "
-            "PDF/HTML export, AI Assistant, and Reverb-TTS voice dictation.",
+            "PDF/HTML/EPUB export, AI Assistant, Reverb-TTS read-aloud, and offline Earlybird-29M Speak-to-Text.",
         )
 
     # ------------------------------------------------------------------ Drag & Drop / Close

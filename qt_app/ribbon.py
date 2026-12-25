@@ -242,7 +242,13 @@ class WordRibbon(QWidget):
         root.setSpacing(0)
 
         self._quick_bar = self._build_quick_access_bar()
-        self._quick_labels = (self._qa_export_btn, self._qa_ai_btn, self._qa_read_btn, self._qa_theme_btn)
+        self._quick_labels = (
+            self._qa_export_btn,
+            self._qa_ai_btn,
+            self._qa_read_btn,
+            self._qa_stt_btn,
+            self._qa_theme_btn,
+        )
         self._quick_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._quick_bar.setMinimumWidth(540)
         root.addWidget(self._quick_bar)
@@ -2071,16 +2077,16 @@ class WordRibbon(QWidget):
         )
         freeze_menu = QMenu(self._sheet_freeze_btn)
         freeze_menu.setToolTipsVisible(True)
-        self._sheet_freeze_top_act = freeze_menu.addAction(
-            "Freeze Top Row",
-            lambda checked: self.actionTriggered.emit("sheet_freeze_top_row", bool(checked)),
-        )
+        self._sheet_freeze_top_act = freeze_menu.addAction("Freeze Top Row")
         self._sheet_freeze_top_act.setCheckable(True)
-        self._sheet_freeze_col_act = freeze_menu.addAction(
-            "Freeze First Column",
-            lambda checked: self.actionTriggered.emit("sheet_freeze_first_col", bool(checked)),
+        self._sheet_freeze_top_act.triggered.connect(
+            lambda checked: self.actionTriggered.emit("sheet_freeze_top_row", bool(checked))
         )
+        self._sheet_freeze_col_act = freeze_menu.addAction("Freeze First Column")
         self._sheet_freeze_col_act.setCheckable(True)
+        self._sheet_freeze_col_act.triggered.connect(
+            lambda checked: self.actionTriggered.emit("sheet_freeze_first_col", bool(checked))
+        )
         freeze_menu.addAction(
             "Freeze Panes at Selection",
             lambda: self.actionTriggered.emit("sheet_freeze_panes", None),

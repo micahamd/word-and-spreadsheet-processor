@@ -95,7 +95,7 @@ class AuthorProfileDialog(QDialog):
         preview_card.setFrameShape(QFrame.Shape.StyledPanel)
         preview_card.setStyleSheet(
             f"QFrame {{ background-color: {pal['banner_bg']}; border: 1px solid {pal['banner_border']}; "
-            "border-radius: 6px; padding: 6px 10px; }}"
+            "border-radius: 6px; padding: 6px 10px; }"
         )
         preview_lay = QVBoxLayout(preview_card)
         preview_lay.setContentsMargins(8, 6, 8, 6)

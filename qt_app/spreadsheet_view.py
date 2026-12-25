@@ -2049,9 +2049,7 @@ class QtSpreadsheetTab(QWidget):
             ov.verticalHeader().setDefaultSectionSize(self.DEFAULT_ROW_HEIGHT)
             ov.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             ov.customContextMenuRequested.connect(
-                lambda p, view=ov: self._show_grid_context_menu(
-                    self.table_view.viewport().mapFromGlobal(view.viewport().mapToGlobal(p))
-                )
+                lambda p, view=ov: self._show_grid_context_menu(p, source_view=view)
             )
             ov.deleteRequested.connect(self._clear_selected_cells)
             ov.copyRequested.connect(self._copy_selection)
@@ -2713,6 +2711,11 @@ class QtSpreadsheetTab(QWidget):
                 else:
                     for snapshot in (entry["before"], entry["after"]):
                         snapshot["raw"] = {k: rewrite(v) for k, v in snapshot["raw"].items()}
+                    if entry.get("other_sheets"):
+                        entry["other_sheets"] = [
+                            (eng, {coord: (rewrite(b), rewrite(a)) for coord, (b, a) in deltas.items()})
+                            for eng, deltas in entry["other_sheets"]
+                        ]
             for coord, value in sheet.engine.raw_cells.items():
                 sheet.engine.raw_cells[coord] = rewrite(value)
         for sheet in self._sheets:
@@ -2727,6 +2730,7 @@ class QtSpreadsheetTab(QWidget):
             self._modified = True
             self.modifiedChanged.emit(True)
         if index == self._active_sheet_idx:
+            self.model.sheet_name = cleaned
             self.activeSheetChanged.emit(cleaned)
         return True
 
@@ -3997,8 +4001,9 @@ class QtSpreadsheetTab(QWidget):
     def _emit_ai_refer(self, mode: str) -> None:
         self.aiReferSelectionRequested.emit(mode, self.get_ai_selection_reference_text(mode))
 
-    def _show_grid_context_menu(self, pos) -> None:
-        idx = self.table_view.indexAt(pos)
+    def _show_grid_context_menu(self, pos, source_view=None) -> None:
+        view = source_view or self.table_view
+        idx = view.indexAt(pos)
         sel_model = self.table_view.selectionModel()
         if idx.isValid() and sel_model is not None and not sel_model.isSelected(idx):
             self._restore_current_cell(idx.row(), idx.column())
@@ -4027,7 +4032,7 @@ class QtSpreadsheetTab(QWidget):
         menu.addAction("Sort A-Z", lambda: self.sort_active_column(ascending=True))
         menu.addAction("Sort Z-A", lambda: self.sort_active_column(ascending=False))
         menu.addAction("Auto-Fit Columns", self.auto_fit_columns)
-        menu.exec(self.table_view.viewport().mapToGlobal(pos))
+        menu.exec(view.viewport().mapToGlobal(pos))
 
     def _show_col_header_context_menu(self, pos) -> None:
         h_hdr = self.table_view.horizontalHeader()

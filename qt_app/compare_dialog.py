@@ -81,7 +81,8 @@ class CompareCombineDialog(QDialog):
             f"QPushButton {{ background-color: {pal['btn_bg']}; color: {pal['btn_fg']}; "
             f"border: 1px solid {pal['btn_border']}; border-radius: 5px; padding: 6px 14px; font-weight: 500; }}"
             f"QPushButton:hover {{ background-color: {pal['btn_hover']}; }}"
-            f"QPushButton:disabled {{ opacity: 0.5; }}"
+            f"QPushButton:disabled {{ background-color: {pal['dialog_bg']}; color: {pal['banner_muted']}; "
+            f"border-color: {pal['browser_border']}; }}"
         )
 
         root = QVBoxLayout(self)
@@ -93,7 +94,7 @@ class CompareCombineDialog(QDialog):
         base_card.setFrameShape(QFrame.Shape.StyledPanel)
         base_card.setStyleSheet(
             f"QFrame {{ background-color: {pal['banner_bg']}; border: 1px solid {pal['banner_border']}; "
-            "border-radius: 6px; padding: 6px 10px; }}"
+            "border-radius: 6px; padding: 6px 10px; }"
         )
         base_lay = QVBoxLayout(base_card)
         base_lay.setContentsMargins(8, 6, 8, 6)
@@ -138,7 +139,7 @@ class CompareCombineDialog(QDialog):
         dest_card.setFrameShape(QFrame.Shape.StyledPanel)
         dest_card.setStyleSheet(
             f"QFrame {{ background-color: {pal['banner_bg']}; border: 1px solid {pal['banner_border']}; "
-            "border-radius: 6px; padding: 6px 10px; }}"
+            "border-radius: 6px; padding: 6px 10px; }"
         )
         dest_lay = QVBoxLayout(dest_card)
         dest_lay.setContentsMargins(8, 6, 8, 6)
@@ -166,7 +167,7 @@ class CompareCombineDialog(QDialog):
         summary_card.setFrameShape(QFrame.Shape.StyledPanel)
         summary_card.setStyleSheet(
             f"QFrame {{ background-color: {pal['banner_bg']}; border: 1px solid {pal['banner_border']}; "
-            "border-radius: 6px; padding: 6px 10px; }}"
+            "border-radius: 6px; padding: 6px 10px; }"
         )
         sum_lay = QHBoxLayout(summary_card)
         sum_lay.setContentsMargins(8, 6, 8, 6)

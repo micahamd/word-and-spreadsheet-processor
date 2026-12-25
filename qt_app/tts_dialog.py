@@ -237,7 +237,7 @@ class DictationPropertiesQtDialog(QDialog):
         self._engine_badge.setText(text)
         self._engine_badge.setStyleSheet(
             f"QLabel {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
-            "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }}"
+            "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }"
         )
 
     # ------------------------------------------------------------------ UI Construction

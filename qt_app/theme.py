@@ -472,6 +472,7 @@ def build_qt_stylesheet(settings: Dict[str, Any]) -> str:
     table_hdr = t["table_hdr"]
 
     chevron_icon = (_ICONS_DIR / ("chevron-down-light.png" if dark else "chevron-down-dark.png")).as_posix()
+    check_icon = (_ICONS_DIR / ("checkmark-dark.png" if accent_fg == "#0f172a" else "checkmark-light.png")).as_posix()
     dropdown_bg = _shade_hex(ribbon_bg, 0.14 if dark else -0.06)
     dropdown_hover_bg = hover_bg
     status_hover_bg = _shade_hex(status_bg, 0.14 if _hex_luminance(status_bg) < 128.0 else -0.10)
@@ -1044,6 +1045,7 @@ QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
 QCheckBox::indicator:checked {{
     background-color: {accent};
     border-color: {accent};
+    image: url("{check_icon}");
 }}
 
 QRadioButton::indicator:checked {{
@@ -1201,7 +1203,7 @@ class ThemeCustomizerDialog(QDialog):
             btn.setStyleSheet(
                 f"QPushButton {{ background-color: {hex_val}; color: {fg}; "
                 "border: 1px solid #888888; border-radius: 4px; padding: 4px 10px; "
-                "font-weight: 600; }}"
+                "font-weight: 600; }"
             )
 
     def _on_preset_changed(self, preset_name: str) -> None:

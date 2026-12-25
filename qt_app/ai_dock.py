@@ -2919,6 +2919,7 @@ class AIChatDock(QDockWidget):
     def cleanup(self) -> None:
         """Stop all running branch worker threads and close persistent CLI sessions."""
         jobs = list(self._active_jobs.values())
+        had_jobs = bool(jobs)
         for job in jobs:
             try:
                 job.cancel_event.set()
@@ -2940,6 +2941,15 @@ class AIChatDock(QDockWidget):
         self._active_jobs.clear()
         self._pending_notices.clear()
         self._completed_workers.clear()
+        if had_jobs:
+            try:
+                self._sync_generation_ui(explicit_status="Cancelled")
+            except RuntimeError:
+                pass
+            try:
+                self.busyStateChanged.emit(False, "")
+            except RuntimeError:
+                pass
         if isinstance(self.llm_client, CliClient):
             try:
                 self.llm_client.close_session()
@@ -3997,5 +4007,4 @@ class AIChatDock(QDockWidget):
         worker.deleteLater()
 
     def closeEvent(self, event) -> None:
-        self.cleanup()
         super().closeEvent(event)
