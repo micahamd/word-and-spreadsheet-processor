@@ -1166,10 +1166,18 @@ class ReverbTTSManager:
         out_path = _resolve_safe_voice_path(self.voices_dir, fname)
 
         frames: List[np.ndarray] = []
-        block = int(sample_rate * 0.1)
+        actual_sr = int(sample_rate)
+        try:
+            stream_ctx = sd.InputStream(samplerate=actual_sr, channels=1, dtype="float32")
+        except Exception:
+            info = sd.query_devices(kind="input")
+            actual_sr = int(round(float(info["default_samplerate"])))
+            stream_ctx = sd.InputStream(samplerate=actual_sr, channels=1, dtype="float32")
+
+        block = max(1, int(actual_sr * 0.1))
         total_steps = max(1, int(round(duration_sec / 0.1)))
 
-        with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
+        with stream_ctx as stream:
             for step in range(total_steps):
                 if abort_event is not None and abort_event.is_set():
                     return None
@@ -1185,7 +1193,7 @@ class ReverbTTSManager:
         if not frames:
             raise RuntimeError("No audio captured from microphone.")
         audio = np.concatenate(frames, axis=0).reshape(-1)
-        sf.write(str(out_path), audio, sample_rate)
+        sf.write(str(out_path), audio, actual_sr)
         _restrict_permissions(out_path, is_dir=False)
         return out_path
 
@@ -1309,20 +1317,23 @@ class ReverbTTSManager:
         from PySide6.QtCore import QTimer
         engine = QTextToSpeech("sapi")
         self._windows_speech = engine
+        self._windows_on_complete = on_complete
         pending = iter(enumerate(chunks, 1))
 
         def finish(error=""):
             if self._windows_speech is not engine:
                 return
             self._windows_speech = None
+            cb = getattr(self, "_windows_on_complete", None)
+            self._windows_on_complete = None
             engine.deleteLater()
             self._set_speaking(False)
             message = f"TTS Error: {error}" if error else "Dictation complete"
             self._emit_status(message)
             if status_cb:
                 status_cb(message)
-            if on_complete:
-                on_complete(bool(error))
+            if cb:
+                cb(bool(error))
 
         def advance():
             if cancel.is_set() or self._windows_speech is not engine:
@@ -1553,8 +1564,15 @@ class ReverbTTSManager:
             ev.set()
         if self._windows_speech is not None:
             engine, self._windows_speech = self._windows_speech, None
+            cb = getattr(self, "_windows_on_complete", None)
+            self._windows_on_complete = None
             engine.stop()
             engine.deleteLater()
+            if cb is not None:
+                try:
+                    cb(True)
+                except Exception:
+                    pass
         if WINSOUND_AVAILABLE and winsound is not None:
             try:
                 winsound.PlaySound(None, winsound.SND_PURGE)

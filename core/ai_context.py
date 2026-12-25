@@ -9,12 +9,13 @@ def terms(text):
     return set(re.findall(r"\w{2,}", text.casefold()))
 
 
-def _annotate(node, revisions):
+def _annotate(node, revisions, top_level=False):
     attrs = node.get("attrs") or {}
     if node.get("type") == "image":
-        return {"type": "text", "text": "[Image " + str(attrs.get("alt") or "") + "]"}
+        text_node = {"type": "text", "text": "[Image " + str(attrs.get("alt") or "") + "]"}
+        return {"type": "paragraph", "content": [text_node]} if top_level else text_node
     if "content" in node:
-        return dict(node, content=[_annotate(n, revisions) for n in node["content"]])
+        return dict(node, content=[_annotate(n, revisions, top_level=False) for n in node["content"]])
     if revisions and node.get("type") == "text":
         text = node["text"]
         keep = []
@@ -35,7 +36,7 @@ def document_context(payload, query="", include_comments=True, revisions=False, 
     outline, chunks, stack = [], [], []
     section, heading_score = "Intro", 0
     for i, block in enumerate(payload["doc"].get("content", []), 1):
-        body = prosemirror_to_markdown({"content": [_annotate(block, revisions)]},
+        body = prosemirror_to_markdown({"content": [_annotate(block, revisions, top_level=True)]},
                                        include_comments=include_comments).strip()
         if not body:
             continue

@@ -999,7 +999,7 @@ def inject_docx_comments_parts(docx_path: str, records: List[dict]):
             zout.writestr('word/comments.xml', comments_xml)
             zout.writestr('word/commentsExtended.xml', comments_ext_xml)
 
-        shutil.move(tmp_path, abs_path)
+        os.replace(tmp_path, abs_path)
     except Exception:
         if os.path.exists(tmp_path):
             try:

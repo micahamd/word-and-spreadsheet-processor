@@ -3223,6 +3223,20 @@ def _set_drawing_docpr_and_wrap(run, attrs: dict):
     drawing.replace(inline_el, anchor)
 
 
+def _load_docx_image_stream(raw: bytes, mime_hint: str = "") -> io.BytesIO:
+    """Return a python-docx compatible image stream, converting WebP/other raster formats to PNG."""
+    hint = str(mime_hint or "").lower()
+    if "webp" in hint:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            out = io.BytesIO()
+            im.save(out, format="PNG")
+            out.seek(0)
+            return out
+    return io.BytesIO(raw)
+
+
 def _add_image_to_paragraph(paragraph, attrs: dict, max_width_in: float):
     src = str(attrs.get('src') or '').strip()
     if not src:
@@ -3249,22 +3263,51 @@ def _add_image_to_paragraph(paragraph, attrs: dict, max_width_in: float):
     run = paragraph.add_run()
     if src.startswith('data:'):
         try:
-            _, b64_part = src.split(',', 1)
-            raw = base64.b64decode(b64_part)
-            run.add_picture(io.BytesIO(raw), **add_kwargs)
+            header, b64_part = src.split(',', 1)
+            raw = base64.b64decode(re.sub(r'\s+', '', b64_part))
+            stream = _load_docx_image_stream(raw, mime_hint=header)
+            try:
+                run.add_picture(stream, **add_kwargs)
+            except Exception:
+                from PIL import Image
+
+                with Image.open(io.BytesIO(raw)) as im:
+                    png_buf = io.BytesIO()
+                    im.save(png_buf, format='PNG')
+                    png_buf.seek(0)
+                run.add_picture(png_buf, **add_kwargs)
             _set_drawing_docpr_and_wrap(run, attrs)
             return
         except Exception:
             pass
     elif os.path.isfile(src):
         try:
-            run.add_picture(src, **add_kwargs)
+            ext = os.path.splitext(src)[1].lower()
+            if ext == '.webp':
+                from PIL import Image
+
+                with Image.open(src) as im:
+                    png_buf = io.BytesIO()
+                    im.save(png_buf, format='PNG')
+                    png_buf.seek(0)
+                run.add_picture(png_buf, **add_kwargs)
+            else:
+                try:
+                    run.add_picture(src, **add_kwargs)
+                except Exception:
+                    from PIL import Image
+
+                    with Image.open(src) as im:
+                        png_buf = io.BytesIO()
+                        im.save(png_buf, format='PNG')
+                        png_buf.seek(0)
+                    run.add_picture(png_buf, **add_kwargs)
             _set_drawing_docpr_and_wrap(run, attrs)
             return
         except Exception:
             pass
 
-    alt = str(attrs.get('alt') or src)
+    alt = str(attrs.get('alt') or ('' if src.startswith('data:') else src) or 'embedded image')
     run.add_text(f'[Image: {alt}]')
 
 
@@ -5310,7 +5353,7 @@ def _inject_docx_notes_parts(
             for pname, pbytes in new_parts.items():
                 zout.writestr(pname, pbytes)
 
-        shutil.move(tmp_path, abs_path)
+        os.replace(tmp_path, abs_path)
     except Exception:
         if os.path.exists(tmp_path):
             try:

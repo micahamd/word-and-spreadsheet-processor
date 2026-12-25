@@ -246,7 +246,7 @@ def publish(payload, path, title, author="", language="en", *, epub=True):
                 subtype = subtype.lower()
                 encoding = encoding.lower()
                 if encoding == "base64":
-                    data_bytes = base64.b64decode(raw_data, validate=True)
+                    data_bytes = base64.b64decode(re.sub(r"\s+", "", raw_data), validate=True)
                 else:
                     svg_text = unquote(raw_data) if ("%" in raw_data and "<" not in raw_data) else raw_data
                     data_bytes = svg_text.encode("utf-8")
@@ -319,7 +319,7 @@ def publish(payload, path, title, author="", language="en", *, epub=True):
         if kind == "doc":
             return body
         if kind == "heading":
-            level = min(6, max(1, int(attrs.get("level", 1))))
+            level = min(6, max(1, int(attrs.get("level") or 1)))
             anchor = f"heading-{len(headings) + 1}"
             label = re.sub("<[^>]+>", "", body).strip() or "Section"
             headings.append((anchor, label))

@@ -649,6 +649,7 @@ def _is_special_block_start(lines: List[str], idx: int) -> bool:
         or _TABLE_STYLE_RE.match(line)
         or _INDENT_RE.match(line)
         or _CAPTION_RE.match(line)
+        or _SHAPE_RE.match(line)
     ):
         return True
     if _FENCE_OPEN_RE.match(line):
@@ -1236,6 +1237,7 @@ def _serialize_inline_nodes(
     nodes: List[dict],
     include_deleted: bool = False,
     include_comments: bool = True,
+    footnotes_out: Optional[List[Tuple[str, str]]] = None,
 ) -> str:
     parts: List[str] = []
     active_comments: List[str] = []
@@ -1289,6 +1291,17 @@ def _serialize_inline_nodes(
             target_id = str(cr_attrs.get('targetId') or '').strip()
             display = str(cr_attrs.get('display') or cr_attrs.get('label') or target_id or '')
             parts.append(f'<!-- ref:{target_id} -->{display}<!-- /ref -->')
+        elif ntype == 'footnote':
+            fn_attrs = node.get('attrs') or {}
+            raw_fid = str(
+                fn_attrs.get('id')
+                or fn_attrs.get('number')
+                or ((len(footnotes_out) + 1) if footnotes_out is not None else 1)
+            ).strip()
+            fid = re.sub(r'[^A-Za-z0-9_-]', '-', raw_fid) or '1'
+            parts.append(f'[^{fid}]')
+            if footnotes_out is not None:
+                footnotes_out.append((fid, str(fn_attrs.get('text') or '')))
 
     _sync_comments([])
     return ''.join(parts)
@@ -1299,6 +1312,7 @@ def _serialize_list_md(
     depth: int,
     include_deleted: bool,
     include_comments: bool,
+    footnotes_out: Optional[List[Tuple[str, str]]] = None,
 ) -> List[str]:
     ltype = list_node.get('type')
     start = int((list_node.get('attrs') or {}).get('start') or 1)
@@ -1320,9 +1334,9 @@ def _serialize_list_md(
         for child in item.get('content') or ():
             ctype = child.get('type')
             if ctype in ('bulletList', 'orderedList', 'taskList'):
-                lines.extend(_serialize_list_md(child, depth + 1, include_deleted, include_comments))
+                lines.extend(_serialize_list_md(child, depth + 1, include_deleted, include_comments, footnotes_out))
             elif ctype == 'paragraph':
-                txt = _serialize_inline_nodes(child.get('content') or [], include_deleted, include_comments)
+                txt = _serialize_inline_nodes(child.get('content') or [], include_deleted, include_comments, footnotes_out)
                 if first_para:
                     lines.append(f'{prefix}{txt}')
                     first_para = False
@@ -1337,6 +1351,7 @@ def _serialize_table_md(
     table_node: dict,
     include_deleted: bool,
     include_comments: bool,
+    footnotes_out: Optional[List[Tuple[str, str]]] = None,
 ) -> str:
     rows_pm = [r for r in (table_node.get('content') or []) if isinstance(r, dict) and r.get('type') == 'tableRow']
     if not rows_pm:
@@ -1364,7 +1379,7 @@ def _serialize_table_md(
                 if blk.get('type') in ('paragraph', 'heading'):
                     if cell_align is None:
                         cell_align = (blk.get('attrs') or {}).get('textAlign')
-                    t = _serialize_inline_nodes(blk.get('content') or [], include_deleted, include_comments)
+                    t = _serialize_inline_nodes(blk.get('content') or [], include_deleted, include_comments, footnotes_out)
                     if t:
                         cell_parts.append(t)
             cell_text = ' '.join(cell_parts).replace('\n', ' ').replace('|', r'\|').strip()
@@ -1423,6 +1438,7 @@ def _serialize_blocks_md(
     blocks: List[dict],
     include_deleted: bool,
     include_comments: bool,
+    footnotes_out: Optional[List[Tuple[str, str]]] = None,
 ) -> List[str]:
     out_blocks: List[str] = []
     cap_counters: Dict[str, int] = {}
@@ -1434,7 +1450,7 @@ def _serialize_blocks_md(
 
         if ntype == 'heading':
             level = max(1, min(6, int(attrs.get('level') or 1)))
-            txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments)
+            txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments, footnotes_out)
             line = f'{"#" * level} {txt}'.rstrip()
             align = attrs.get('textAlign')
             if align in ('center', 'right', 'justify'):
@@ -1443,7 +1459,7 @@ def _serialize_blocks_md(
             out_blocks.append(f'{ind_pref}{line}')
 
         elif ntype == 'paragraph':
-            txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments)
+            txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments, footnotes_out)
             align = attrs.get('textAlign')
             if align in ('center', 'right', 'justify'):
                 txt = f'<div align="{align}">{txt}</div>'
@@ -1451,7 +1467,7 @@ def _serialize_blocks_md(
             out_blocks.append(f'{ind_pref}{txt}')
 
         elif ntype == 'blockquote':
-            inner_blks = _serialize_blocks_md(node.get('content') or [], include_deleted, include_comments)
+            inner_blks = _serialize_blocks_md(node.get('content') or [], include_deleted, include_comments, footnotes_out)
             q_lines: List[str] = []
             for idx_b, ib in enumerate(inner_blks):
                 if idx_b > 0:
@@ -1467,7 +1483,7 @@ def _serialize_blocks_md(
             out_blocks.append(f'{tick}{lang}\n{code_txt}\n{tick}')
 
         elif ntype in ('bulletList', 'orderedList', 'taskList'):
-            list_lines = _serialize_list_md(node, 0, include_deleted, include_comments)
+            list_lines = _serialize_list_md(node, 0, include_deleted, include_comments, footnotes_out)
             if list_lines:
                 out_blocks.append('\n'.join(list_lines))
 
@@ -1507,11 +1523,28 @@ def _serialize_blocks_md(
             else:
                 num_val = cap_counters.get(label, 0) + 1
             cap_counters[label] = max(cap_counters.get(label, 0), num_val)
-            body_txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments)
+            body_txt = _serialize_inline_nodes(node.get('content') or [], include_deleted, include_comments, footnotes_out)
             if body_txt:
                 out_blocks.append(f'<!-- caption:{label}:{caption_id} -->**{label} {num_val}:** {body_txt}')
             else:
                 out_blocks.append(f'<!-- caption:{label}:{caption_id} -->**{label} {num_val}:**')
+
+        elif ntype == 'tocBlock':
+            toc_title = str(attrs.get('title') or 'Table of Contents').strip() or 'Table of Contents'
+            raw_entries = attrs.get('entries') or []
+            toc_lines = [f'## {toc_title}']
+            for entry in raw_entries:
+                if not isinstance(entry, dict):
+                    continue
+                etext = str(entry.get('text') or '').strip()
+                if not etext:
+                    continue
+                try:
+                    lvl = max(1, min(6, int(entry.get('level') or 1)))
+                except (TypeError, ValueError):
+                    lvl = 1
+                toc_lines.append(f'{"  " * (lvl - 1)}- {etext}')
+            out_blocks.append('\n'.join(toc_lines) if len(toc_lines) > 1 else '<!-- toc -->')
 
         elif ntype == 'image':
             out_blocks.append(_serialize_image_md(attrs))
@@ -1527,7 +1560,7 @@ def _serialize_blocks_md(
             out_blocks.append(f'$$\n{latex}\n$$')
 
         elif ntype == 'table':
-            tbl_md = _serialize_table_md(node, include_deleted, include_comments)
+            tbl_md = _serialize_table_md(node, include_deleted, include_comments, footnotes_out)
             if tbl_md:
                 t_style = attrs.get('tableStyle')
                 if isinstance(t_style, str):
@@ -1559,8 +1592,21 @@ def prosemirror_to_markdown(
         parts.append(_format_doc_layout_line(page_setup))
 
     blocks = doc_node.get('content') if isinstance(doc_node, dict) else []
-    body_blocks = _serialize_blocks_md(blocks or [], include_deleted, include_comments)
+    footnotes_out: List[Tuple[str, str]] = []
+    body_blocks = _serialize_blocks_md(blocks or [], include_deleted, include_comments, footnotes_out)
     parts.extend(body_blocks)
+
+    if footnotes_out:
+        fn_lines: List[str] = []
+        seen_fn_ids: set = set()
+        for fid, ftext in footnotes_out:
+            if fid in seen_fn_ids:
+                continue
+            seen_fn_ids.add(fid)
+            clean_ftext = ' '.join(str(ftext or '').splitlines()).strip()
+            fn_lines.append(f'[^{fid}]: {clean_ftext}')
+        if fn_lines:
+            parts.append('\n'.join(fn_lines))
 
     md_text = '\n\n'.join(parts)
     if md_text and not md_text.endswith('\n'):

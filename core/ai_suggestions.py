@@ -1283,11 +1283,102 @@ def compute_ast_track_changes_from_docs(
                     search_from = sa + 1
             rev_tokens = rev_work
 
+        def _token_comment_marks_by_char(tok: dict) -> List[List[dict]]:
+            if tok.get('kind') != 'text':
+                return []
+            per_char: List[List[dict]] = []
+            for seg_txt, seg_marks in tok.get('segments') or ():
+                cmarks = [
+                    copy.deepcopy(m)
+                    for m in (seg_marks or ())
+                    if isinstance(m, dict) and m.get('type') == 'comment'
+                ]
+                for _ in seg_txt:
+                    per_char.append(cmarks)
+            return per_char
+
+        def _merge_comment_marks_onto_token(otok: dict, rtok: dict) -> Tuple[dict, bool]:
+            if otok.get('kind') != 'text' or rtok.get('kind') != 'text':
+                return otok, False
+            r_chars = _token_comment_marks_by_char(rtok)
+            if not any(r_chars):
+                return otok, False
+            o_chars: List[Tuple[str, List[dict]]] = []
+            for seg_txt, seg_marks in otok.get('segments') or ():
+                for ch in seg_txt:
+                    o_chars.append((ch, [copy.deepcopy(m) for m in (seg_marks or ()) if isinstance(m, dict)]))
+            if len(o_chars) != len(r_chars):
+                return otok, False
+            changed = False
+            merged_chars: List[Tuple[str, List[dict]]] = []
+            for (ch, o_marks), r_cmarks in zip(o_chars, r_chars):
+                if r_cmarks:
+                    existing_cids = {
+                        str((m.get('attrs') or {}).get('commentId') or '').strip()
+                        for m in o_marks
+                        if isinstance(m, dict) and m.get('type') == 'comment'
+                    }
+                    for rm in r_cmarks:
+                        rcid = str((rm.get('attrs') or {}).get('commentId') or '').strip()
+                        if rcid and rcid not in existing_cids:
+                            o_marks.append(copy.deepcopy(rm))
+                            existing_cids.add(rcid)
+                            changed = True
+                merged_chars.append((ch, o_marks))
+            if not changed:
+                return otok, False
+            new_segs: List[Tuple[str, List[dict]]] = []
+            cur_txt: List[str] = [merged_chars[0][0]]
+            cur_marks = merged_chars[0][1]
+            for ch, mlist in merged_chars[1:]:
+                if mlist == cur_marks:
+                    cur_txt.append(ch)
+                else:
+                    new_segs.append((''.join(cur_txt), cur_marks))
+                    cur_txt = [ch]
+                    cur_marks = mlist
+            new_segs.append((''.join(cur_txt), cur_marks))
+            new_tok = dict(otok)
+            new_tok['segments'] = new_segs
+            return new_tok, True
+
+        def _merge_comment_marks_for_equal_tokens(
+            orig_toks: List[dict],
+            rev_toks: List[dict],
+        ) -> Tuple[List[dict], bool]:
+            out_toks: List[dict] = []
+            any_changed = False
+            for otok, rtok in zip(orig_toks, rev_toks):
+                mtok, chg = _merge_comment_marks_onto_token(otok, rtok)
+                out_toks.append(mtok)
+                if chg:
+                    any_changed = True
+            return out_toks, any_changed
+
         orig_keys = [t['key'] for t in orig_tokens]
         rev_keys = [t['key'] for t in rev_tokens]
 
         if orig_keys == rev_keys:
-            return copy.deepcopy(orig_blk), False, []
+            merged_toks, comments_merged = _merge_comment_marks_for_equal_tokens(orig_tokens, rev_tokens)
+            if not comments_merged:
+                return copy.deepcopy(orig_blk), False, []
+            rebuilt_nodes: List[dict] = []
+            for tok in merged_toks:
+                if tok['kind'] == 'text':
+                    for seg_txt, seg_marks in tok['segments']:
+                        node: Dict[str, Any] = {'type': 'text', 'text': seg_txt}
+                        if seg_marks:
+                            node['marks'] = copy.deepcopy(seg_marks)
+                        rebuilt_nodes.append(node)
+                else:
+                    rebuilt_nodes.append(copy.deepcopy(tok['node']))
+            out_blk: Dict[str, Any] = {'type': orig_blk['type']}
+            if orig_blk.get('attrs'):
+                out_blk['attrs'] = copy.deepcopy(orig_blk['attrs'])
+            merged_inline = _merge_inline_nodes(rebuilt_nodes)
+            if merged_inline:
+                out_blk['content'] = merged_inline
+            return out_blk, False, []
 
         matcher = difflib.SequenceMatcher(None, orig_keys, rev_keys, autojunk=False)
         emitted_nodes: List[dict] = []
@@ -1388,7 +1479,11 @@ def compute_ast_track_changes_from_docs(
 
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             if tag == 'equal':
-                _emit_equal_tokens(orig_tokens[i1:i2])
+                eq_toks, _ = _merge_comment_marks_for_equal_tokens(
+                    orig_tokens[i1:i2],
+                    rev_tokens[j1:j2],
+                )
+                _emit_equal_tokens(eq_toks)
             elif tag == 'delete':
                 _emit_delete_tokens(orig_tokens[i1:i2])
             elif tag == 'insert':

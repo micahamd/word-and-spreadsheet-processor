@@ -2374,17 +2374,28 @@ def _add_base64_image(
     try:
         # Parse data URI: data:image/png;base64,xxxxx
         header, data = data_uri.split(',', 1)
-        img_bytes = base64.b64decode(data)
-        
+        img_bytes = base64.b64decode(re.sub(r'\s+', '', data))
+
         # Write to temp file
         suffix = '.png'
-        if 'jpeg' in header or 'jpg' in header:
+        hdr_low = header.lower()
+        if 'jpeg' in hdr_low or 'jpg' in hdr_low:
             suffix = '.jpg'
-        elif 'gif' in header:
+        elif 'gif' in hdr_low:
             suffix = '.gif'
-        elif 'webp' in header:
-            suffix = '.webp'
-        elif 'bmp' in header:
+        elif 'webp' in hdr_low:
+            try:
+                from PIL import Image
+                from io import BytesIO
+
+                with Image.open(BytesIO(img_bytes)) as im:
+                    buf = BytesIO()
+                    im.save(buf, format='PNG')
+                    img_bytes = buf.getvalue()
+                suffix = '.png'
+            except Exception:
+                suffix = '.webp'
+        elif 'bmp' in hdr_low:
             suffix = '.bmp'
         
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:

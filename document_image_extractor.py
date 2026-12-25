@@ -68,6 +68,7 @@ class DocumentImageExtractor:
         chunk_size = 65536
         aborted = False
         try:
+            os.makedirs(output_dir, exist_ok=True)
             with zf.open(member_name) as src, open(target_path, 'wb') as dst:
                 while True:
                     chunk = src.read(chunk_size)
@@ -116,7 +117,6 @@ class DocumentImageExtractor:
         if not FITZ_AVAILABLE:
             return "", {}
 
-        os.makedirs(output_dir, exist_ok=True)
         extracted_images: Dict[str, str] = {}
         markdown_pages: List[str] = []
         img_counter = 0
@@ -166,6 +166,7 @@ class DocumentImageExtractor:
                             img_filename = f"img_p{page_num}_{img_counter}.{img_ext}"
                             img_path = os.path.join(output_dir, img_filename)
 
+                            os.makedirs(output_dir, exist_ok=True)
                             with open(img_path, 'wb') as f:
                                 f.write(img_bytes)
 
@@ -203,7 +204,6 @@ class DocumentImageExtractor:
         Extract all image assets from an EPUB archive and rewrite Markdown image tags
         to point to the extracted local files.
         """
-        os.makedirs(output_dir, exist_ok=True)
         extracted_images: Dict[str, str] = {}
         exact_mapping: Dict[str, str] = {}
         basename_mapping: Dict[str, str] = {}
@@ -291,7 +291,6 @@ class DocumentImageExtractor:
         """
         Extract embedded media from DOCX, PPTX, or XLSX archives and link them in Markdown.
         """
-        os.makedirs(output_dir, exist_ok=True)
         extracted_images: Dict[str, str] = {}
         path_mapping: Dict[str, str] = {}
         total_extracted = 0

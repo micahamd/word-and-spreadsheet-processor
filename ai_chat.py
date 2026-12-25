@@ -2093,6 +2093,10 @@ class AnthropicClient(LLMClient):
         if not self.api_key:
             return False, "API key not configured"
         
+        if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
+            self.client = import_module("anthropic").Anthropic(api_key=self.api_key)
+            self._client_api_key = self.api_key
+
         try:
             # Simple test message
             response = self.client.messages.create(
@@ -2381,9 +2385,13 @@ class GeminiClient(LLMClient):
         if not self.api_key:
             return False, "API key not configured"
         
+        if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
+            self.client = import_module("google.genai").Client(api_key=self.api_key)
+            self._client_api_key = self.api_key
+
         try:
             response = self.client.models.generate_content(
-                model="gemini-2.0-flash",
+                model=self.DEFAULT_MODELS[0],
                 contents="Hi"
             )
             return True, "Connection successful!"
@@ -2564,7 +2572,7 @@ class OllamaClient(LLMClient):
         
         for msg in messages:
             if isinstance(msg, dict):
-                api_messages.append(msg)
+                api_messages.append(dict(msg))
             elif isinstance(msg, ChatMessage):
                 api_messages.append({"role": msg.role, "content": msg.content})
         
@@ -2881,6 +2889,10 @@ class DeepSeekClient(LLMClient):
         if not self.api_key:
             return False, "No API key provided."
         
+        if not self.client or getattr(self, '_client_api_key', None) != self.api_key:
+            self.client = import_module("openai").OpenAI(api_key=self.api_key, base_url="https://api.deepseek.com")
+            self._client_api_key = self.api_key
+
         try:
             # Make a minimal test request
             response = self.client.chat.completions.create(
@@ -3255,7 +3267,7 @@ def _parse_agy_models_output(stdout_text: str) -> List[str]:
 
 
 def _terminate_process_cleanly(proc: subprocess.Popen) -> None:
-    """Terminate a child Popen process cleanly, escalating to kill if needed."""
+    """Terminate a child Popen process (and its Windows process tree) cleanly."""
     stdin_pipe = getattr(proc, 'stdin', None)
     if stdin_pipe is not None:
         try:
@@ -3264,15 +3276,27 @@ def _terminate_process_cleanly(proc: subprocess.Popen) -> None:
             pass
     try:
         if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                proc.kill()
+            if sys.platform == "win32" and getattr(proc, "pid", None):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
                 try:
                     proc.wait(timeout=1.0)
                 except Exception:
-                    pass
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
     except Exception:
         try:
             proc.kill()
@@ -4675,8 +4699,11 @@ class CodexClient(_AssistantClient):
                             data = None
                 finally:
                     if process.poll() is None:
-                        process.kill()
-                        process.communicate()
+                        _terminate_process_cleanly(process)
+                        try:
+                            process.communicate(timeout=2)
+                        except Exception:
+                            pass
                 if process.returncode or not output.strip():
                     raise RuntimeError("Codex returned no answer. Check CLI version, login status and model access.")
                 yield output.decode("utf-8", errors="replace").strip()
